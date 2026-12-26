@@ -27,10 +27,10 @@ jobs:
 
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Node einrichten
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
 
@@ -44,10 +44,15 @@ jobs:
 
       - name: Ergebnis notieren
         if: always()
+        # Werte ueber env: - im run:-Block wird jeder ${{ }}-Ausdruck vor dem
+        # Quoting ersetzt und waere dort Shell-Code.
+        env:
+          BASE_URL: ${{ inputs.base_url }}
+          JOB_STATUS: ${{ job.status }}
         run: |
           {
             echo "### Admin-Prüfung"
             echo
-            echo "- Ziel: \`${{ inputs.base_url }}\`"
-            echo "- Ergebnis: ${{ job.status }}"
+            echo "- Ziel: \`$BASE_URL\`"
+            echo "- Ergebnis: $JOB_STATUS"
           } >> "$GITHUB_STEP_SUMMARY"

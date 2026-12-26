@@ -17,6 +17,12 @@ permissions:
   contents: read
   issues: write
 
+# Ohne group koennten ein manueller Testlauf und der Jahreslauf parallel
+# dasselbe Issue anlegen; der zweite Lauf wartet jetzt statt zu doppeln.
+concurrency:
+  group: bfsg-review
+  cancel-in-progress: false
+
 jobs:
   review:
     name: BFSG-Einordnung prüfen
@@ -25,20 +31,24 @@ jobs:
 
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Node einrichten
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
 
       - name: Entscheidungsdatum prüfen
         id: check
         continue-on-error: true
+        # Wert ueber env: - ein ${{ }}-Ausdruck im run:-Block wird vor dem
+        # Quoting ersetzt; "${MAX_DAYS:-}" haelt set -u ruhig, wenn er fehlt.
+        env:
+          MAX_DAYS: ${{ inputs.max_days }}
         run: |
           set -euo pipefail
-          if [ -n "${{ inputs.max_days }}" ]; then
-            node scripts/bfsg-review.mjs --max-days "${{ inputs.max_days }}"
+          if [ -n "${MAX_DAYS:-}" ]; then
+            node scripts/bfsg-review.mjs --max-days "$MAX_DAYS"
           else
             node scripts/bfsg-review.mjs
           fi

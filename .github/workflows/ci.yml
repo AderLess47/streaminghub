@@ -21,10 +21,10 @@ jobs:
 
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Node.js einrichten
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
           cache: npm
@@ -34,6 +34,11 @@ jobs:
 
       - name: App-Versionen abgleichen
         run: npm run check:app-versions
+
+      # Ohne Faelle koennte der Abgleich eine fehlende oder auseinandergelaufene
+      # Versionsangabe still durchwinken, statt den Job rot zu machen.
+      - name: Tests des Versionsabgleichs
+        run: npm run test:app-versions
 
       - name: Typecheck
         run: npm run typecheck
@@ -207,6 +212,58 @@ jobs:
       - name: Tests der Download-Zeitdeckel-Prüfung
         run: npm run test:curl-timeouts
 
+      # Die Pin-Pruefung ist nur so gut wie ihre Faelle: ohne Tests koennte
+      # sie eine Zeile ohne SHA still durchwinken, statt den Job rot zu machen.
+      - name: Tests der Action-Pin-Prüfung
+        run: npm run test:action-pins
+
+      # Wie bei den Action-Pins: ohne Faelle koennte die Pruefung eine fehlende
+      # Angabe im Workflow-Kopf still durchwinken, statt den Job rot zu machen.
+      - name: Tests der Workflow-Kopf-Prüfung
+        run: npm run test:workflow-hygiene
+
+      # Auch die Basis-Images brauchen eigene Faelle: ohne sie wuerde ein
+      # beweglicher Tag oder eine auseinandergelaufene Node-Version still
+      # durchgehen.
+      - name: Tests der Docker-Basis-Image-Prüfung
+        run: npm run test:docker-base-images
+
+      # Die Abdeckungs-Pruefung ist der Grund, warum der docker-Block nicht
+      # still verschwinden kann; ohne Faelle wuerde sie das selbst nicht merken.
+      - name: Tests der Dependabot-Abdeckungsprüfung
+        run: npm run test:dependabot-coverage
+
+      # Die Injection-Pruefung muss selbst geprueft sein: sonst wuerde sie einen
+      # Ausdruck im Shell-Text still durchwinken, statt den Job rot zu machen.
+      - name: Tests der Ausdruck-Injection-Prüfung
+        run: npm run test:expression-injection
+
+      # release-sync laeuft in prebuild (also in jedem Build) und im
+      # Release-Drift-Workflow; ohne diese Faelle faellt ein kaputter Renderer
+      # oder eine gelockerte Validierung erst im naechsten Lauf auf.
+      - name: Tests des Release-Abgleichs
+        run: npm run test:release-sync
+
+      # Der Verdrahtungs-Check muss selbst geprueft sein: sonst winkt er eine
+      # unverdrahtete Pruefung durch, statt den Job rot zu machen.
+      - name: Tests der Checker-Verdrahtung
+        run: npm run test:checker-wiring
+
+      # Muss selbst geprueft sein: sonst winkt der Check eine pull_request_target-
+      # oder ungefilterte workflow_run-Stelle durch, statt den Job rot zu machen.
+      - name: Tests der Trigger- und Secret-Pruefung
+        run: npm run test:trigger-secrets
+
+      # Die Unit-Tests decken inspect()/audit() ab; hier laeuft jeder Checker
+      # als Prozess gegen eine Fixture mit Befund (Exit 1 plus ::error-Zeile)
+      # und einmal im Repo (Exit 0). So ist der Befund auch ueber den Exit belegt.
+      - name: Tests der Checker-Exit-Codes
+        run: npm run test:checker-cli
+
+      # Sonst meldet der Snapshot-Abgleich Umbenennungen falsch - oder gar nicht.
+      - name: Tests des Job-Namen-Snapshots
+        run: npm run test:job-names
+
       - name: Syntaxprüfung des Staging-Prozess-Checks
         run: node --check scripts/staging-process-check.cjs
 
@@ -231,7 +288,7 @@ jobs:
 
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Download, Pruefsumme und Lauf in einem Schritt: das Binary liegt nur in
       # $RUNNER_TEMP und muss nicht ueber $GITHUB_PATH weitergereicht werden.
@@ -301,6 +358,77 @@ jobs:
       - name: Zeitdeckel der Download-Aufrufe pruefen
         run: npm run check:curl-timeouts
 
+      # Actions duerfen nicht wieder auf bewegliche Tags zeigen: ein
+      # verschobener Tag liefe ungeprueft in Jobs mit Deploy- und
+      # Zugangs-Secrets. Verlangt wird der Commit-SHA des Release-Tags mit dem
+      # Tag als Kommentar ("uses: owner/action@<sha> # v5") - genau die
+      # Schreibweise, die Dependabot pflegt. Lokale Aktionen (./...) brauchen
+      # keinen Pin, docker:// einen Digest. Faelle in
+      # scripts/check-action-pins.test.mjs.
+      - name: Action-Pins pruefen
+        run: npm run check:action-pins
+
+      # Jeder Workflow braucht workflow-weites permissions: - sonst darf
+      # GITHUB_TOKEN nach Repository-Standard mehr als der Lauf braucht - und
+      # concurrency:, sonst koennen sich zwei Laeufe ueberholen (doppelte
+      # Deploys, zwei Backups gleichzeitig, zwei Issues). Eine Angabe nur in
+      # einzelnen Jobs deckt die uebrigen Jobs nicht ab und zaehlt nicht.
+      # Faelle in scripts/check-workflow-hygiene.test.mjs.
+      - name: Workflow-Kopf pruefen
+        run: npm run check:workflow-hygiene
+
+      # Die Actions sind per Commit-SHA gepinnt, die Docker-Basis-Images waren
+      # es nicht: "FROM node:22-bookworm-slim" zieht beim naechsten Build, was
+      # gerade unter dem Tag liegt. Verlangt wird image:tag@sha256:<64
+      # Hexzeichen>; dazu muss der Node-Major zu engines.node passen, sonst
+      # laeuft der Server auf einer Version, die das Projekt nicht mehr
+      # zusagt. Stage-Verweise und FROM scratch sind ausgenommen. Faelle in
+      # scripts/check-docker-base-images.test.mjs.
+      - name: Docker-Basis-Images pruefen
+        run: npm run check:docker-base-images
+
+      # Das Schema sagt nur, ob die Eintraege gueltig sind - nicht, ob alle
+      # genutzten Oekosysteme vorkommen. Fehlt der docker-Block, bleiben die
+      # gepinnten Image-Digests stehen und Sicherheitsupdates kommen nicht mehr;
+      # fehlt github-actions, veralten die gepinnten Action-SHAs. Genau diese
+      # Luecke prueft der Schritt "Dependabot-Abdeckung pruefen" weiter unten:
+      # Workflows vorhanden -> Eintrag da, Dockerfile vorhanden -> Eintrag da.
+      # Beim docker-Eintrag zusaetzlich: dessen directory/directories muss das
+      # Verzeichnis des Dockerfile nennen, weil Dependabot nicht rekursiv sucht.
+      # Faelle in scripts/check-dependabot-coverage.test.mjs.
+      - name: Dependabot-Abdeckung pruefen
+        run: npm run check:dependabot-coverage
+
+      # GitHub ersetzt ${{ }} vor der Shell. Steht der Ausdruck im run:-Block,
+      # wird sein Inhalt zu Shell-Code - ein PR-Titel oder Branch-Name mit " oder
+      # $(...) fuehrt dann Befehle aus, im Job mit Secrets und Deploy-Rechten.
+      # Quoting hilft nicht, weil die Ersetzung davor passiert. Verlangt wird der
+      # Umweg ueber env: und "$VAR" im Skript; run unter outputs: ist kein
+      # Schritt und bleibt aussen vor. Faelle in
+      # scripts/check-expression-injection.test.mjs.
+      - name: Ausdruecke in run-Bloecken pruefen
+        run: npm run check:expression-injection
+
+      # Eine Pruefung, die kein Workflow aufruft, wird gruen, ohne etwas zu
+      # pruefen: test:release-sync lief so monatelang in keiner CI, der
+      # Versionsabgleich hatte gar keine Faelle. Der Check haelt beides fest -
+      # fuer jedes check:*/test:*-Skript und jede scripts/*.test.mjs.
+      - name: Checker-Verdrahtung pruefen
+        run: npm run check:checker-wiring
+
+      # pull_request_target gibt PR-Code Secrets und Schreibrechte; ein
+      # workflow_run-Job mit Secrets ohne conclusion-Filter kann auf einem
+      # fehlgeschlagenen oder fremden Lauf arbeiten; secrets.* im workflow-weiten
+      # env: sieht jeder Step und jede Third-Party-Action.
+      - name: Trigger und Secrets pruefen
+        run: npm run check:trigger-secrets
+
+      # Ein umbenannter oder entfernter Job laesst den Required Check der
+      # Branch-Protection ins Leere laufen, ein umbenannter Workflow stoppt
+      # workflow_run-Folgelaeufe. Der Snapshot macht beides sichtbar.
+      - name: Job-Namen mit dem Snapshot vergleichen
+        run: npm run check:job-names
+
   # Typecheck faengt Typfehler, aber keine Buildfehler: fehlgeschlagenes
   # Prerendering, verbotene Client-/Server-Importe oder PostCSS-Probleme fallen
   # erst beim next build auf. Der Build braucht keine Secrets.
@@ -313,10 +441,10 @@ jobs:
       NEXT_TELEMETRY_DISABLED: "1"
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Node.js einrichten
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
           cache: npm
@@ -337,7 +465,7 @@ jobs:
 
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Staging-Image bauen
         run: |
@@ -363,10 +491,10 @@ jobs:
 
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Java 17 einrichten
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "17"
@@ -375,7 +503,7 @@ jobs:
       # legt ~/.gradle vorher an, worauf setup-gradle Restore und Save
       # ueberspringt und jeder Lauf die Abhaengigkeiten neu laedt.
       - name: Gradle einrichten
-        uses: gradle/actions/setup-gradle@v5
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
         with:
           gradle-version: "8.11.1"
 
@@ -432,7 +560,7 @@ jobs:
       # Der Cache nimmt beiden Jars den Download ganz ab: der 429 trifft nur
       # noch den ersten Lauf nach einer Aenderung an ROBOLECTRIC_JARS.
       - name: Robolectric-Jars aus dem Cache holen
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/robolectric-deps
           # Der Jar-Stand ist die einzige Aenderungsquelle. Bewusst ohne
@@ -498,7 +626,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: StreamingHubCore testen
         run: |
