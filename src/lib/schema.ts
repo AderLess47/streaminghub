@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS users (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   last_login_at TEXT,
-  disabled_at TEXT
+  disabled_at TEXT,
+  credential_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   mfa_ok INTEGER NOT NULL DEFAULT 0,
+  auth_version INTEGER NOT NULL DEFAULT 0,
   ip TEXT,
   user_agent TEXT
 );

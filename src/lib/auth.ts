@@ -1,5 +1,5 @@
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
-import { addSeconds, get, nowIso, run } from "./db";
+import { addSeconds, get, nowIso, run, transaction } from "./db";
 
 const SCRYPT_N = 16_384;
 const SCRYPT_r = 8;
@@ -116,16 +116,22 @@ type AuthTokenRow = {
 };
 
 export function consumeAuthToken(raw: string, kind: AuthTokenKind): AuthTokenRow | null {
-  const row = get<AuthTokenRow>(
-    `SELECT id, user_id, kind, expires_at, used_at FROM auth_tokens
-     WHERE token_hash = ? AND kind = ?`,
-    sha256(raw),
-    kind,
-  );
-  if (!row || row.used_at) return null;
-  if (new Date(row.expires_at).getTime() < Date.now()) return null;
-  run(`UPDATE auth_tokens SET used_at = ? WHERE id = ?`, nowIso(), row.id);
-  return row;
+  return transaction(() => {
+    const row = get<AuthTokenRow>(
+      `SELECT id, user_id, kind, expires_at, used_at FROM auth_tokens
+       WHERE token_hash = ? AND kind = ?`,
+      sha256(raw),
+      kind,
+    );
+    if (!row || row.used_at) return null;
+    if (new Date(row.expires_at).getTime() < Date.now()) return null;
+    const changed = run(
+      `UPDATE auth_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL`,
+      nowIso(),
+      row.id,
+    );
+    return Number(changed.changes ?? 0) === 1 ? row : null;
+  });
 }
 
 export const normalizeEmail = (email: string) => email.trim().toLowerCase();

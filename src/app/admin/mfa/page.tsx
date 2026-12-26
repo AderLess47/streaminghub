@@ -7,16 +7,17 @@ import { Alert } from "@/components/ui";
 import { getI18n } from "@/i18n";
 import { confirmMfaSetupAction, startMfaSetupAction } from "@/lib/actions/admin";
 import { get } from "@/lib/db";
-import { getSessionUser, isStaff } from "@/lib/session";
+import { getSessionActor, isMfaPending, isStaff } from "@/lib/session";
 import { otpauthUri } from "@/lib/totp";
 
 export const metadata: Metadata = { title: "MFA einrichten", robots: { index: false } };
 
 export default async function AdminMfaPage() {
   const { t } = await getI18n();
-  const user = await getSessionUser();
+  const user = await getSessionActor();
 
   if (!user) redirect("/login?next=/admin");
+  if (isMfaPending(user)) redirect("/admin/login?step=mfa");
   if (!isStaff(user.role)) redirect("/dashboard?error=forbidden");
 
   const row = get<{ secret: string; confirmed_at: string | null }>(

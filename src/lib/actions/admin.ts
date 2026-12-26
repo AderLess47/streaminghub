@@ -11,14 +11,14 @@ import {
   setContactMessageStatus,
   type ContactMessageStatus,
 } from "@/lib/contact-messages";
-import { all, get, nowIso, run } from "@/lib/db";
+import { all, get, nowIso, run, transaction } from "@/lib/db";
 import { FEATURE_FLAGS } from "@/lib/flags";
 import { setMaintenanceMode } from "@/lib/maintenance";
 import { DEFAULT_TRIAL_DAYS } from "@/lib/trial";
 import { generateRecoveryCodes, generateTotpSecret, verifyTotp } from "@/lib/totp";
 import { resendMail, sendMail, ticketReplyMail } from "@/lib/mail";
 import { cleanupOverLimitDevices } from "@/lib/device-cleanup";
-import { requireAdmin, requireStaff, getSessionUser } from "@/lib/session";
+import { requireAdmin, requireStaff, getSessionActor, isMfaPending } from "@/lib/session";
 import { m3uPlaylistSchema } from "@/lib/validation";
 
 export type MfaState = {
@@ -132,7 +132,16 @@ export async function updateCustomerRoleAction(formData: FormData) {
     if (admins <= 1) fail("Der letzte Administrator kann seine Rolle nicht verlieren.");
   }
 
-  run(`UPDATE users SET role = ?, updated_at = ? WHERE id = ?`, role, nowIso(), userId);
+  transaction(() => {
+    run(
+      `UPDATE users SET role = ?, credential_version = credential_version + 1, updated_at = ? WHERE id = ?`,
+      role,
+      nowIso(),
+      userId,
+    );
+    // Rollenwechsel widerruft alle bestehenden Sitzungen des Kontos.
+    run(`DELETE FROM sessions WHERE user_id = ?`, userId);
+  });
   logAudit({
     action: "admin.role_changed",
     actorId: admin.id,
@@ -154,13 +163,15 @@ export async function toggleCustomerDisabledAction(formData: FormData) {
   const target = get<{ email: string }>(`SELECT email FROM users WHERE id = ?`, userId);
   if (!target) return;
 
-  run(
-    `UPDATE users SET disabled_at = ?, updated_at = ? WHERE id = ?`,
-    disable ? nowIso() : null,
-    nowIso(),
-    userId,
-  );
-  if (disable) run(`DELETE FROM sessions WHERE user_id = ?`, userId);
+  transaction(() => {
+    run(
+      `UPDATE users SET disabled_at = ?, credential_version = credential_version + 1, updated_at = ? WHERE id = ?`,
+      disable ? nowIso() : null,
+      nowIso(),
+      userId,
+    );
+    if (disable) run(`DELETE FROM sessions WHERE user_id = ?`, userId);
+  });
 
   logAudit({
     action: disable ? "admin.customer_disabled" : "admin.customer_enabled",
@@ -177,7 +188,16 @@ export async function toggleCustomerDisabledAction(formData: FormData) {
 export async function resetCustomerMfaAction(formData: FormData) {
   const admin = await requireAdmin();
   const userId = String(formData.get("userId") ?? "");
-  run(`DELETE FROM mfa_secrets WHERE user_id = ?`, userId);
+  transaction(() => {
+    run(`DELETE FROM mfa_secrets WHERE user_id = ?`, userId);
+    run(
+      `UPDATE users SET credential_version = credential_version + 1, updated_at = ? WHERE id = ?`,
+      nowIso(),
+      userId,
+    );
+    // Faktorwechsel widerruft alle bestehenden Sitzungen des Kontos.
+    run(`DELETE FROM sessions WHERE user_id = ?`, userId);
+  });
   logAudit({
     action: "admin.mfa_reset",
     actorId: admin.id,
@@ -669,8 +689,10 @@ export async function setMaintenanceModeAction(formData: FormData) {
 /* ------------------------------ MFA enrollment ----------------------------- */
 
 export async function startMfaSetupAction() {
-  const user = await getSessionUser();
-  if (!user || (user.role !== "admin" && user.role !== "support")) {
+  const user = await getSessionActor();
+  if (!user) redirect("/login?next=/admin");
+  if (isMfaPending(user)) redirect("/admin/login?step=mfa");
+  if (user.role !== "admin" && user.role !== "support") {
     redirect("/dashboard?error=forbidden");
   }
   const existing = get<{ confirmed_at: string | null }>(
@@ -691,8 +713,11 @@ export async function startMfaSetupAction() {
 }
 
 export async function confirmMfaSetupAction(_prev: MfaState, formData: FormData): Promise<MfaState> {
-  const user = await getSessionUser();
-  if (!user || (user.role !== "admin" && user.role !== "support")) {
+  const user = await getSessionActor();
+  if (!user || isMfaPending(user)) {
+    return { ok: false, message: "Nicht berechtigt." };
+  }
+  if (user.role !== "admin" && user.role !== "support") {
     return { ok: false, message: "Nicht berechtigt." };
   }
   const code = String(formData.get("code") ?? "").trim();
@@ -709,12 +734,21 @@ export async function confirmMfaSetupAction(_prev: MfaState, formData: FormData)
   }
 
   const recoveryCodes = generateRecoveryCodes();
-  run(
-    `UPDATE mfa_secrets SET confirmed_at = ?, recovery_codes = ? WHERE user_id = ?`,
-    nowIso(),
-    JSON.stringify(recoveryCodes),
-    user.id,
-  );
+  transaction(() => {
+    run(
+      `UPDATE mfa_secrets SET confirmed_at = ?, recovery_codes = ? WHERE user_id = ?`,
+      nowIso(),
+      JSON.stringify(recoveryCodes),
+      user.id,
+    );
+    // Faktorwechsel: alle alten Sitzungen verfallen, auch die aktuelle.
+    run(
+      `UPDATE users SET credential_version = credential_version + 1, updated_at = ? WHERE id = ?`,
+      nowIso(),
+      user.id,
+    );
+    run(`DELETE FROM sessions WHERE user_id = ?`, user.id);
+  });
   logAudit({ action: "admin.mfa_enabled", actorId: user.id, actorEmail: user.email });
   revalidatePath("/admin/mfa");
   return { ok: true, message: "MFA ist aktiv.", recoveryCodes };

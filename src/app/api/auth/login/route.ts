@@ -6,23 +6,17 @@ import { verifyTotp } from "@/lib/totp";
 import { rateLimit, rateLimitKey } from "@/lib/rate-limit";
 import {
   applySessionCookie,
-  createSession,
+  createSessionGuarded,
   discardCurrentSession,
+  readCredentialSnapshot,
+  StaleCredentialError,
 } from "@/lib/session-helpers";
 import { loginSchema } from "@/lib/validation";
 
 export const runtime = "nodejs";
 
-type UserRow = {
-  id: string;
-  email: string;
-  password_hash: string;
-  role: string;
-  email_verified: number;
-  disabled_at: string | null;
-  mfa_secret: string | null;
-  mfa_confirmed: string | null;
-};
+const STALE_MESSAGE =
+  "Die Anmeldedaten oder der Kontostand haben sich während der Anmeldung geändert. Bitte melde dich erneut an.";
 
 export async function POST(request: Request) {
   if (!isSameOrigin(request)) return apiError("forbidden", "Ungültige Herkunft der Anfrage.");
@@ -38,72 +32,96 @@ export async function POST(request: Request) {
   const emailLimit = rateLimit(rateLimitKey("login:email", email), 8, 900);
   if (!emailLimit.allowed) return tooManyRequests(emailLimit.retryAfterSeconds);
 
-  const user = get<UserRow>(
-    `SELECT u.id, u.email, u.password_hash, u.role, u.email_verified, u.disabled_at,
-            m.secret AS mfa_secret, m.confirmed_at AS mfa_confirmed
-     FROM users u LEFT JOIN mfa_secrets m ON m.user_id = u.id
-     WHERE u.email = ?`,
+  const found = get<{ id: string; email: string }>(
+    `SELECT id, email FROM users WHERE email = ?`,
     email,
   );
+  const snapshot = found ? readCredentialSnapshot(found.id) : null;
 
-  if (!user || !(await verifyPasswordAsync(parsed.data.password, user.password_hash))) {
+  if (!snapshot || !(await verifyPasswordAsync(parsed.data.password, snapshot.passwordHash))) {
     logAudit({ action: "auth.login_failed", actorEmail: email, ip });
     return apiError("invalid_request", "E-Mail-Adresse oder Passwort ist falsch.");
   }
-  if (user.disabled_at) {
+  if (snapshot.disabledAt) {
     return apiError("forbidden", "Dieses Konto ist deaktiviert. Bitte kontaktiere den Support.");
   }
 
-  const staffRole = user.role === "admin" || user.role === "support";
-  const mfaRequired = Boolean(user.mfa_confirmed && user.mfa_secret) && staffRole;
+  const staffRole = snapshot.role === "admin" || snapshot.role === "support";
+  const mfaRequired = Boolean(snapshot.mfaConfirmed && snapshot.mfaSecret) && staffRole;
+  const userAgent = request.headers.get("user-agent");
 
-  if (mfaRequired) {
-    if (!parsed.data.mfaCode) {
-      // Nur eine Sitzung für den MFA-Schritt: Sie darf weder Dashboard noch
-      // Kontodaten erreichen (siehe isMfaPending in session.ts).
-      await discardCurrentSession();
-      const pendingSession = await createSession(user.id, {
-        ip,
-        userAgent: request.headers.get("user-agent"),
-        mfaOk: false,
-      });
-      await applySessionCookie(pendingSession);
-      return json({ ok: true, mfaRequired: true });
-    }
-    const token = parsed.data.mfaCode.trim();
-    const validTotp = user.mfa_secret ? verifyTotp(user.mfa_secret, token) : false;
-    const recovery = user.id ? checkRecoveryCode(user.id, token) : false;
-    if (!validTotp && !recovery) {
-      logAudit({ action: "auth.mfa_failed", actorId: user.id, actorEmail: email, ip });
-      return apiError("invalid_request", "Der Code ist ungültig.");
+  let recoveryCode: string | null = null;
+  if (mfaRequired && parsed.data.mfaCode) {
+    const code = parsed.data.mfaCode.trim();
+    const validTotp = snapshot.mfaSecret ? verifyTotp(snapshot.mfaSecret, code) : false;
+    if (!validTotp) {
+      const normalized = code.toUpperCase();
+      let codes: string[] = [];
+      try {
+        codes = JSON.parse(snapshot.mfaRecoveryCodes) as string[];
+      } catch {
+        codes = [];
+      }
+      if (!Array.isArray(codes) || !codes.includes(normalized)) {
+        logAudit({ action: "auth.mfa_failed", actorId: snapshot.userId, actorEmail: found!.email, ip });
+        return apiError("invalid_request", "Der Code ist ungültig.");
+      }
+      recoveryCode = normalized;
     }
   }
 
-  await discardCurrentSession();
-  const session = await createSession(user.id, {
-    ip,
-    userAgent: request.headers.get("user-agent"),
-    mfaOk: true,
-  });
-  await applySessionCookie(session);
-  run(`UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?`, nowIso(), nowIso(), user.id);
+  if (mfaRequired && !parsed.data.mfaCode) {
+    // Nur eine Sitzung für den MFA-Schritt: Sie darf weder Dashboard noch
+    // Kontodaten erreichen (siehe isMfaPending in session.ts).
+    const issued = createSessionGuarded({
+      userId: snapshot.userId,
+      expected: snapshot,
+      meta: { ip, userAgent, mfaOk: false },
+    });
+    if (!issued.ok) {
+      logAudit({ action: "auth.login_stale", actorId: snapshot.userId, actorEmail: found!.email, ip });
+      return apiError("invalid_request", STALE_MESSAGE);
+    }
+    await discardCurrentSession();
+    await applySessionCookie(issued.token);
+    return json({ ok: true, mfaRequired: true });
+  }
 
-  logAudit({ action: "auth.login", actorId: user.id, actorEmail: user.email, ip });
+  const expectedCodes = snapshot.mfaRecoveryCodes;
+  const issued = createSessionGuarded({
+    userId: snapshot.userId,
+    expected: snapshot,
+    meta: { ip, userAgent, mfaOk: true },
+    beforeCommit:
+      recoveryCode === null
+        ? undefined
+        : () => {
+            const remaining = (JSON.parse(expectedCodes) as string[]).filter(
+              (candidate) => candidate !== recoveryCode,
+            );
+            const changed = run(
+              `UPDATE mfa_secrets SET recovery_codes = ? WHERE user_id = ? AND recovery_codes = ?`,
+              JSON.stringify(remaining),
+              snapshot.userId,
+              expectedCodes,
+            );
+            if (Number(changed.changes ?? 0) !== 1) throw new StaleCredentialError();
+          },
+  });
+  if (!issued.ok) {
+    logAudit({ action: "auth.login_stale", actorId: snapshot.userId, actorEmail: found!.email, ip });
+    return apiError("invalid_request", STALE_MESSAGE);
+  }
+
+  await discardCurrentSession();
+  await applySessionCookie(issued.token);
+  run(`UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?`, nowIso(), nowIso(), snapshot.userId);
+
+  logAudit({ action: "auth.login", actorId: snapshot.userId, actorEmail: found!.email, ip });
 
   return json({
     ok: true,
     redirectTo: staffRole ? "/admin" : "/dashboard",
-    emailVerified: Boolean(user.email_verified),
+    emailVerified: Boolean(get<{ email_verified: number }>(`SELECT email_verified FROM users WHERE id = ?`, snapshot.userId)?.email_verified),
   });
-}
-
-function checkRecoveryCode(userId: string, token: string) {
-  const row = get<{ recovery_codes: string }>(`SELECT recovery_codes FROM mfa_secrets WHERE user_id = ?`, userId);
-  if (!row) return false;
-  const codes = JSON.parse(row.recovery_codes) as string[];
-  const normalized = token.trim().toUpperCase();
-  if (!codes.includes(normalized)) return false;
-  const remaining = codes.filter((code) => code !== normalized);
-  run(`UPDATE mfa_secrets SET recovery_codes = ? WHERE user_id = ?`, JSON.stringify(remaining), userId);
-  return true;
 }

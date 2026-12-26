@@ -4,7 +4,7 @@ import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
 import { hashPasswordAsync, randomToken, verifyPasswordAsync } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
-import { get, nowIso, run } from "@/lib/db";
+import { get, nowIso, run, transaction } from "@/lib/db";
 import { getEntitlements } from "@/lib/entitlements";
 import { env } from "@/lib/env";
 import {
@@ -137,15 +137,43 @@ export async function changePasswordAction(
       fieldErrors: { currentPassword: "Das aktuelle Passwort ist falsch." },
     };
   }
-
-  run(
-    `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`,
-    await hashPasswordAsync(parsed.data.newPassword),
-    nowIso(),
-    user.id,
-  );
+  const verifiedHash = row.password_hash;
+  const newHash = await hashPasswordAsync(parsed.data.newPassword);
   const current = await currentSessionTokenHash();
-  invalidateUserSessions(user.id, current ?? undefined);
+
+  const changed = transaction(() => {
+    const updated = run(
+      `UPDATE users SET password_hash = ?, credential_version = credential_version + 1, updated_at = ?
+       WHERE id = ? AND password_hash = ?`,
+      newHash,
+      nowIso(),
+      user.id,
+      verifiedHash,
+    );
+    if (Number(updated.changes ?? 0) !== 1) return false;
+    const version = get<{ credential_version: number }>(
+      `SELECT credential_version FROM users WHERE id = ?`,
+      user.id,
+    )?.credential_version;
+    if (current) {
+      run(`DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`, user.id, current);
+      run(
+        `UPDATE sessions SET auth_version = ? WHERE token_hash = ?`,
+        Number(version ?? 0),
+        current,
+      );
+    } else {
+      run(`DELETE FROM sessions WHERE user_id = ?`, user.id);
+    }
+    return true;
+  });
+  if (!changed) {
+    return {
+      ok: false,
+      message: "Das Passwort wurde inzwischen geändert. Bitte melde dich erneut an.",
+      fieldErrors: { currentPassword: "Das Passwort wurde inzwischen geändert." },
+    };
+  }
   logAudit({ action: "account.password_changed", actorId: user.id, actorEmail: user.email });
   return { ok: true, message: "Passwort geändert. Andere Sitzungen wurden abgemeldet." };
 }

@@ -71,6 +71,12 @@ function migrate(db: DatabaseSync) {
 
   // Geräte: warum ein Gerät abgemeldet wurde (Trial-Ende, Abo-Ende, Aufräumen,
   // Admin oder Kunde selbst). Alte Zeilen haben keinen Grund und bleiben NULL.
+  // Sicherheitsrelevante Kontozustände: Passwort, Rolle, MFA und Sperre
+  // erhöhen die Version. Sitzungen speichern ihre Ausstellungsversion und
+  // gelten nicht mehr, wenn der Stand nicht mehr passt.
+  addColumn(db, "users", "credential_version", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "sessions", "auth_version", "INTEGER NOT NULL DEFAULT 0");
+
   addColumn(db, "devices", "revoked_reason", "TEXT");
 
   addColumn(db, "customer_playlists", "customer_requested", "INTEGER NOT NULL DEFAULT 0");
@@ -156,9 +162,28 @@ export function run(sql: string, ...params: SQLInputValue[]) {
 /** node:sqlite has no boolean binding – normalise before writing. */
 export const bit = (value: boolean | number) => (value ? 1 : 0);
 
+let transactionDepth = 0;
+
 export function transaction<T>(fn: () => T): T {
   const db = getDb();
+  if (transactionDepth > 0) {
+    const name = `sp_${transactionDepth}`;
+    db.exec(`SAVEPOINT ${name}`);
+    transactionDepth += 1;
+    try {
+      const result = fn();
+      db.exec(`RELEASE ${name}`);
+      return result;
+    } catch (error) {
+      db.exec(`ROLLBACK TO ${name}`);
+      db.exec(`RELEASE ${name}`);
+      throw error;
+    } finally {
+      transactionDepth -= 1;
+    }
+  }
   db.exec("BEGIN IMMEDIATE");
+  transactionDepth += 1;
   try {
     const result = fn();
     db.exec("COMMIT");
@@ -166,6 +191,8 @@ export function transaction<T>(fn: () => T): T {
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
+  } finally {
+    transactionDepth -= 1;
   }
 }
 
