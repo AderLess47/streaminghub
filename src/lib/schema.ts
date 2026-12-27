@@ -192,7 +192,11 @@ CREATE TABLE IF NOT EXISTS checkout_attempts (
   expiry_claim_expires_at TEXT,
   -- Persistente Fälligkeit und begrenzter automatischer Wiederanlauf (R5-02).
   next_attempt_at TEXT,
-  auto_retry_exhausted INTEGER NOT NULL DEFAULT 0
+  auto_retry_exhausted INTEGER NOT NULL DEFAULT 0,
+  -- WP-01 R7: Herkunft der Zeile. R7 schreibt 'r7'; Zeilen aus R5/R6 oder
+  -- Defaults des Altcodes bleiben 'legacy' und dürfen nicht allein wegen
+  -- provider_attempts=0 als nie gesendet gelten.
+  attempt_origin TEXT NOT NULL DEFAULT 'legacy'
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_checkout_attempt_active
   ON checkout_attempts(user_id) WHERE status IN ('creating', 'ready', 'expiring');

@@ -156,6 +156,7 @@ function attemptRows(userId: string) {
     expiry_claim_expires_at: string | null;
     next_attempt_at: string | null;
     auto_retry_exhausted: number;
+    attempt_origin: string | null;
   }>(
     `SELECT id, status, interval, price_id, coupon_id, email, locale,
             consent_accepted_at, consent_version, idempotency_key,
@@ -163,7 +164,7 @@ function attemptRows(userId: string) {
             subscription_state_version, expires_at, closed_at, close_reason,
             expiry_attempts, last_error, provider_result_unknown, provider_attempts,
             expiry_claim_owner, expiry_claim_expires_at, next_attempt_at,
-            auto_retry_exhausted
+            auto_retry_exhausted, attempt_origin
      FROM checkout_attempts WHERE user_id = ? ORDER BY created_at ASC, id ASC`,
     userId,
   );
@@ -228,6 +229,8 @@ type FakeSession = {
   key: string;
   body: string;
   expired: boolean;
+  completed: boolean;
+  paymentStatus: string;
 };
 
 type ProviderHookContext = { key: string; body: URLSearchParams; bodyText: string };
@@ -265,6 +268,8 @@ function createProvider() {
       key,
       body: bodyText,
       expired: false,
+      completed: false,
+      paymentStatus: "paid",
     };
     sessionsByKey.set(key, session);
     sessionsById.set(id, session);
@@ -317,6 +322,12 @@ function createProvider() {
       }
       const session = sessionsById.get(id);
       if (!session) return jsonResponse({ error: { message: "not found" } }, 404);
+      if (session.completed) {
+        return jsonResponse(
+          { error: { code: "invalid_request", message: "Session is complete" } },
+          400,
+        );
+      }
       if (session.expired) {
         return jsonResponse(
           { error: { code: "invalid_request", message: "Session already expired" } },
@@ -333,7 +344,18 @@ function createProvider() {
         const custom = await onSessionGet(id);
         if (custom) return custom;
       }
-      throw new Error(`unerwarteter Sitzungsabruf: ${url}`);
+      const session = sessionsById.get(id);
+      if (!session) return jsonResponse({ error: { message: "not found" } }, 404);
+      const original = new URLSearchParams(session.body);
+      const owner = original.get("metadata[userId]") ?? original.get("client_reference_id");
+      return jsonResponse({
+        id: session.id,
+        object: "checkout.session",
+        status: session.completed ? "complete" : session.expired ? "expired" : "open",
+        payment_status: session.expired ? "unpaid" : session.paymentStatus,
+        metadata: owner ? { userId: owner } : {},
+        client_reference_id: owner,
+      });
     }
     if (url.includes("/v1/subscriptions/")) {
       const id = decodeURIComponent(url.split("/v1/subscriptions/")[1].split("?")[0]);
@@ -362,13 +384,17 @@ function createProvider() {
     createKeys,
     createBodies,
     expireCalls,
-    effectiveSessions: () => [...sessionsById.values()].filter((s) => !s.expired).length,
+    effectiveSessions: () =>
+      [...sessionsById.values()].filter((s) => !s.expired && !s.completed).length,
     uniqueSessions: () => sessionsById.size,
     successfulExpires: () => successfulExpires,
     session: (id: string) => sessionsById.get(id),
-    markCompleted(id: string) {
+    markCompleted(id: string, paymentStatus = "paid") {
       const session = sessionsById.get(id);
-      if (session) session.expired = true;
+      if (session) {
+        session.completed = true;
+        session.paymentStatus = paymentStatus;
+      }
     },
     setFailExpire(value: boolean) {
       failExpire = value;
@@ -2029,6 +2055,986 @@ await check("R6/R5-01-N: überschrittenes Schlüssel-Zeitfenster erzeugt keine n
     console.log(
       `MESSUNG r6-key-window: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length} ungeklaert=${recovery.checkoutAttemptsUnresolved}`,
     );
+  });
+});
+
+/* ------------------- WP-01 R7: R6-01/02/03-Regressionstests ------------ */
+
+function insertLegacyAttempt(input: {
+  id: string;
+  userId: string;
+  status?: string;
+  sessionId?: string | null;
+  expiresAt: string;
+  createdAt: string;
+  lastError?: string | null;
+  closedAt?: string | null;
+  closeReason?: string | null;
+}) {
+  const sessionId = input.sessionId ?? null;
+  run(
+    `INSERT INTO checkout_attempts
+       (id, user_id, provider, interval, price_id, coupon_id, email, locale,
+        consent_accepted_at, consent_version, idempotency_key, status,
+        provider_session_id, provider_session_url, claim_owner, claim_expires_at,
+        subscription_state_version, expires_at, created_at, updated_at, closed_at,
+        close_reason, expiry_attempts, last_error)
+     VALUES (?, ?, 'stripe', 'month', 'price_month_r5', NULL, ?, 'de',
+             '2026-07-01T00:00:00.000Z', '2026-01', ?, ?, ?, ?, NULL, NULL,
+             0, ?, ?, ?, ?, ?, 0, ?)`,
+    input.id,
+    input.userId,
+    `${input.userId}@example.test`,
+    `checkout-attempt-${input.id}`,
+    input.status ?? "creating",
+    sessionId,
+    sessionId ? `https://checkout.test/${sessionId}` : null,
+    input.expiresAt,
+    input.createdAt,
+    input.createdAt,
+    input.closedAt ?? null,
+    input.closeReason ?? null,
+    input.lastError ?? null,
+  );
+}
+
+async function firstTransientFailureCase(
+  kind: "429" | "503" | "timeout",
+  userId: string,
+) {
+  seedUser(userId);
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 8, 1, 10, 0, 0);
+  await provider.withProvider(async () => {
+    if (kind === "timeout") provider.setNetworkFailNextCreate(1);
+    else provider.setFailNextCreateStatus(Number(kind));
+    const first = await createWebCheckout({
+      userId,
+      email: `${userId}@example.test`,
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(first.ok, false);
+    assert.equal(!first.ok && first.code, "provider_error");
+    let rows = attemptRows(userId);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "creating");
+    assert.equal(rows[0].provider_attempts, 1);
+    assert.equal(rows[0].provider_result_unknown, 1);
+    assert.equal(rows[0].provider_session_id, null);
+    assert.equal(rows[0].claim_owner, null);
+    assert.equal(rows[0].attempt_origin, "r7");
+    const firstKey = rows[0].idempotency_key;
+    assert.equal(provider.distinctKeys(), 1);
+
+    const retry = await createWebCheckout({
+      userId,
+      email: `${userId}@example.test`,
+      locale: "de",
+      now: t0 + 1_000,
+    });
+    assert.equal(retry.ok, true);
+    assert.equal(retry.ok && retry.sessionId, "cs_1");
+    rows = attemptRows(userId);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "ready");
+    assert.equal(rows[0].idempotency_key, firstKey);
+    assert.equal(rows[0].provider_result_unknown, 0);
+    assert.equal(rows[0].provider_attempts, 2);
+    assert.equal(provider.createKeys.length, 2);
+    assert.equal(provider.createKeys[0], firstKey);
+    assert.equal(provider.createKeys[1], firstKey);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(provider.expireCalls.length, 0);
+    console.log(
+      `MESSUNG r7-first-${kind}: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} versuche=${rows[0].provider_attempts}`,
+    );
+  });
+}
+
+await check("R7/R6-01-A: erstmalige eindeutige Ablehnung 403 gibt den Vorgang für einen legitimen Neustart frei", async () => {
+  seedUser("r7-first-403");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 8, 1, 9, 0, 0);
+  await provider.withProvider(async () => {
+    provider.setFailNextCreateStatus(403);
+    const failed = await createWebCheckout({
+      userId: "r7-first-403",
+      email: "r7-first-403@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(!failed.ok && failed.code, "provider_error");
+    let rows = attemptRows("r7-first-403");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "failed");
+    assert.equal(rows[0].close_reason, "provider_error");
+    assert.equal(rows[0].provider_attempts, 1);
+    assert.equal(rows[0].provider_result_unknown, 0, "nachweislich erster abgelehnter Versuch");
+    assert.equal(provider.uniqueSessions(), 0);
+    const fresh = await createWebCheckout({
+      userId: "r7-first-403",
+      email: "r7-first-403@example.test",
+      locale: "de",
+      now: t0 + 1_000,
+    });
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.ok && fresh.sessionId, "cs_1");
+    rows = attemptRows("r7-first-403");
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].status, "failed");
+    assert.equal(rows[1].status, "ready");
+    assert.notEqual(rows[0].idempotency_key, rows[1].idempotency_key);
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.expireCalls.length, 0);
+  });
+});
+
+await check("R7/R6-01-B: erstmalige 429-Antwort bleibt unbekannt und setzt denselben Schlüssel fort", () =>
+  firstTransientFailureCase("429", "r7-first-429"));
+await check("R7/R6-01-C: erstmalige 503-Antwort bleibt unbekannt und setzt denselben Schlüssel fort", () =>
+  firstTransientFailureCase("503", "r7-first-503"));
+await check("R7/R6-01-D: Timeout/Netzabbruch bleibt unbekannt und setzt denselben Schlüssel fort", () =>
+  firstTransientFailureCase("timeout", "r7-first-timeout"));
+
+await check("R7/R6-01-E: Erfolg → Antwortverlust → HTTP 401 → Retry hält Schlüssel und Sitzung stabil", () =>
+  lostResponseThenErrorCase(401, "r7-lost-401"));
+await check("R7/R6-01-F: Erfolg → Antwortverlust → HTTP 400 → Retry hält Schlüssel und Sitzung stabil", () =>
+  lostResponseThenErrorCase(400, "r7-lost-400"));
+await check("R7/R6-01-G: Erfolg → Antwortverlust → HTTP 403 → Retry hält Schlüssel und Sitzung stabil", () =>
+  lostResponseThenErrorCase(403, "r7-lost-403"));
+
+await check("R7/R6-01-H: Prozessabbruch nach Anbietererfolg, Neustart, HTTP 401 vor Schlüsselabgleich erzeugt keine zweite Sitzung", async () => {
+  seedUser("r7-crash-401");
+  const provider = createProvider();
+  const t0 = Date.now();
+  await provider.withProvider(async () => {
+    await assert.rejects(
+      () =>
+        createWebCheckout({
+          userId: "r7-crash-401",
+          email: "r7-crash-401@example.test",
+          locale: "de",
+          now: t0,
+          hooks: {
+            afterProviderCreate: () => {
+              throw new Error("simulierter Abbruch nach Anbietererfolg");
+            },
+          },
+        }),
+      /simulierter Abbruch nach Anbietererfolg/,
+    );
+    let rows = attemptRows("r7-crash-401");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "creating");
+    assert.equal(rows[0].provider_attempts, 1);
+    assert.equal(rows[0].provider_result_unknown, 1, "vor dem externen Aufruf atomar gesetzt");
+    assert.equal(rows[0].provider_session_id, null);
+    assert.ok(rows[0].claim_owner);
+    const originalKey = rows[0].idempotency_key;
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+
+    simulateRestart();
+    provider.setFailNextCreateStatus(401);
+    const retry = await createWebCheckout({
+      userId: "r7-crash-401",
+      email: "r7-crash-401@example.test",
+      locale: "de",
+      now: t0 + 16_000,
+    });
+    assert.equal(retry.ok, false);
+    assert.equal(!retry.ok && retry.code, "provider_error");
+    rows = attemptRows("r7-crash-401");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "creating", "spätere 401 schließt früheren Erfolg nicht aus");
+    assert.equal(rows[0].provider_result_unknown, 1);
+    assert.equal(rows[0].provider_attempts, 2);
+    assert.equal(rows[0].idempotency_key, originalKey);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(provider.expireCalls.length, 0);
+
+    const resolved = await createWebCheckout({
+      userId: "r7-crash-401",
+      email: "r7-crash-401@example.test",
+      locale: "de",
+      now: t0 + 17_000,
+    });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.ok && resolved.sessionId, "cs_1");
+    rows = attemptRows("r7-crash-401");
+    assert.equal(rows[0].status, "ready");
+    assert.equal(rows[0].provider_result_unknown, 0);
+    assert.equal(rows[0].idempotency_key, originalKey);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    console.log(
+      `MESSUNG r7-crash-401: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} versuche=${rows[0].provider_attempts}`,
+    );
+  });
+});
+
+await check("R7/R6-01-I: Abbruch nach Antwortverlust und Neustart klärt die alte Sitzung und gibt frei", async () => {
+  seedUser("r7-abort-lost");
+  const provider = createProvider();
+  const t0 = Date.now();
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, "r7-abort-lost", t0);
+    simulateRestart();
+    const canceled = await cancelCheckoutAttempt("r7-abort-lost", { now: t0 + 1_000 });
+    assert.equal(canceled.ok, true);
+    const rows = attemptRows("r7-abort-lost");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "aborted");
+    assert.equal(rows[0].provider_session_id, "cs_1");
+    assert.equal(rows[0].provider_result_unknown, 0);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 0);
+    assert.deepEqual(provider.expireCalls, ["cs_1"]);
+  });
+});
+
+await check("R7/R6-02-A: R6 → R5 → R7 ohne Schemaabbau erkennt offene Altcode-Zeile trotz Marker und klärt vor Couponwechsel", async () => {
+  seedUser("r7-r6-r5-r7");
+  const provider = createProvider();
+  const t0 = Date.now();
+  const key = "checkout-attempt-att-r7-legacy-a";
+  const originalBody = new URLSearchParams({
+    mode: "subscription",
+    "line_items[0][price]": "price_month_r5",
+    "line_items[0][quantity]": "1",
+    customer_email: "r7-r6-r5-r7@example.test",
+    client_reference_id: "r7-r6-r5-r7",
+    "metadata[userId]": "r7-r6-r5-r7",
+  }).toString();
+  const existing = provider.persistSession(key, originalBody);
+  insertLegacyAttempt({
+    id: "att-r7-legacy-a",
+    userId: "r7-r6-r5-r7",
+    expiresAt: new Date(t0 + CHECKOUT_ATTEMPT_TTL_MS).toISOString(),
+    createdAt: new Date(t0 - 5_000).toISOString(),
+  });
+  let rows = attemptRows("r7-r6-r5-r7");
+  assert.equal(rows[0].provider_attempts, 0, "Altcode-Spaltendefault");
+  assert.equal(rows[0].provider_result_unknown, 0);
+  assert.equal(rows[0].attempt_origin, "legacy");
+
+  await provider.withProvider(async () => {
+    simulateRestart();
+    rows = attemptRows("r7-r6-r5-r7");
+    assert.equal(rows[0].status, "creating");
+    assert.equal(rows[0].provider_attempts, 1, "Null aus Default beweist keinen unterbliebenen Aufruf");
+    assert.equal(rows[0].provider_result_unknown, 1);
+    assert.equal(rows[0].attempt_origin, "legacy");
+
+    const changed = await createWebCheckout({
+      userId: "r7-r6-r5-r7",
+      email: "r7-r6-r5-r7@example.test",
+      locale: "de",
+      couponId: "coupon_conv_r5",
+      now: t0 + 1_000,
+    });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.ok && changed.sessionId, "cs_2");
+    rows = attemptRows("r7-r6-r5-r7");
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].status, "superseded");
+    assert.equal(rows[0].close_reason, "parameters_changed");
+    assert.equal(rows[0].provider_session_id, existing.id);
+    assert.equal(rows[0].provider_result_unknown, 0);
+    assert.equal(rows[1].status, "ready");
+    assert.equal(rows[1].coupon_id, "coupon_conv_r5");
+    assert.equal(rows[1].attempt_origin, "r7");
+    assert.deepEqual(provider.expireCalls, [existing.id]);
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.uniqueSessions(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(provider.createBodies[0].get("discounts[0][coupon]"), null, "alte Parameter zur Klärung");
+    assert.equal(provider.createBodies[1].get("discounts[0][coupon]"), "coupon_conv_r5");
+    console.log(
+      `MESSUNG r7-r6-r5-r7: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R7/R6-02-B: Altcode-Zeile mit Null-Defaults wird auch ohne Neustart nicht als nie gesendet freigegeben", async () => {
+  seedUser("r7-legacy-live");
+  const provider = createProvider();
+  const t0 = Date.now();
+  const key = "checkout-attempt-att-r7-legacy-b";
+  const existing = provider.persistSession(
+    key,
+    new URLSearchParams({
+      "line_items[0][price]": "price_month_r5",
+      customer_email: "r7-legacy-live@example.test",
+      client_reference_id: "r7-legacy-live",
+      "metadata[userId]": "r7-legacy-live",
+    }).toString(),
+  );
+  insertLegacyAttempt({
+    id: "att-r7-legacy-b",
+    userId: "r7-legacy-live",
+    expiresAt: new Date(t0 + CHECKOUT_ATTEMPT_TTL_MS).toISOString(),
+    createdAt: new Date(t0 - 5_000).toISOString(),
+  });
+  await provider.withProvider(async () => {
+    const changed = await createWebCheckout({
+      userId: "r7-legacy-live",
+      email: "r7-legacy-live@example.test",
+      locale: "de",
+      couponId: "coupon_conv_r5",
+      now: t0 + 1_000,
+    });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.ok && changed.sessionId, "cs_2");
+    assert.deepEqual(provider.expireCalls, [existing.id]);
+    const rows = attemptRows("r7-legacy-live");
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].status, "superseded");
+    assert.equal(rows[0].provider_session_id, existing.id);
+    assert.equal(rows[0].provider_attempts, 1);
+    assert.equal(provider.uniqueSessions(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+  });
+});
+
+await check("R7/R6-02-C: R7 → R5 → R7 schützt gültige Sitzung und laufenden R7-Claim und erkennt neue Altcode-Zeile", async () => {
+  for (const userId of ["r7-protect-ready", "r7-protect-claim", "r7-protect-legacy"]) seedUser(userId);
+  const provider = createProvider();
+  const t0 = Date.now();
+  await provider.withProvider(async () => {
+    const ready = await createWebCheckout({
+      userId: "r7-protect-ready",
+      email: "r7-protect-ready@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(ready.ok, true);
+    const claimExpires = new Date(t0 + 60_000).toISOString();
+    run(
+      `INSERT INTO checkout_attempts
+         (id, user_id, provider, interval, price_id, coupon_id, email, locale,
+          consent_accepted_at, consent_version, idempotency_key, status,
+          claim_owner, claim_expires_at, subscription_state_version, expires_at,
+          created_at, updated_at, expiry_attempts, provider_attempts,
+          provider_result_unknown, attempt_origin)
+       VALUES ('att-r7-live-claim', 'r7-protect-claim', 'stripe', 'month', 'price_month_r5', NULL,
+               'r7-protect-claim@example.test', 'de', '2026-07-01T00:00:00.000Z', '2026-01',
+               'checkout-attempt-att-r7-live-claim', 'creating', 'live-r7-owner', ?, 0, ?,
+               ?, ?, 0, 0, 0, 'r7')`,
+      claimExpires,
+      new Date(t0 + CHECKOUT_ATTEMPT_TTL_MS).toISOString(),
+      new Date(t0).toISOString(),
+      new Date(t0).toISOString(),
+    );
+    insertLegacyAttempt({
+      id: "att-r7-new-legacy",
+      userId: "r7-protect-legacy",
+      expiresAt: new Date(t0 + CHECKOUT_ATTEMPT_TTL_MS).toISOString(),
+      createdAt: new Date(t0 - 1_000).toISOString(),
+    });
+
+    simulateRestart();
+    const assertProtected = () => {
+      const readyRow = attemptRows("r7-protect-ready")[0];
+      assert.equal(readyRow.status, "ready");
+      assert.equal(readyRow.provider_session_id, "cs_1");
+      assert.equal(readyRow.provider_result_unknown, 0);
+      assert.equal(readyRow.attempt_origin, "r7");
+      const claimRow = attemptRows("r7-protect-claim")[0];
+      assert.equal(claimRow.status, "creating");
+      assert.equal(claimRow.claim_owner, "live-r7-owner");
+      assert.equal(claimRow.claim_expires_at, claimExpires);
+      assert.equal(claimRow.provider_attempts, 0);
+      assert.equal(claimRow.provider_result_unknown, 0);
+      assert.equal(claimRow.attempt_origin, "r7");
+      const legacyRow = attemptRows("r7-protect-legacy")[0];
+      assert.equal(legacyRow.provider_attempts, 1);
+      assert.equal(legacyRow.provider_result_unknown, 1);
+      assert.equal(legacyRow.attempt_origin, "legacy");
+    };
+    assertProtected();
+    simulateRestart();
+    assertProtected();
+    console.log("MESSUNG r7-protect: ready=ready claim=live legacy=unknown idempotent=true");
+  });
+});
+
+await check("R7/R6-02-D: Tarifwechsel nach Altcode-Rückfall klärt alte Sitzung und beendet sie vor neuem Vorgang", async () => {
+  seedUser("r7-legacy-tariff");
+  const provider = createProvider();
+  const t0 = Date.now();
+  const key = "checkout-attempt-att-r7-legacy-d";
+  const existing = provider.persistSession(
+    key,
+    new URLSearchParams({
+      "line_items[0][price]": "price_month_r5",
+      customer_email: "r7-legacy-tariff@example.test",
+      client_reference_id: "r7-legacy-tariff",
+      "metadata[userId]": "r7-legacy-tariff",
+    }).toString(),
+  );
+  insertLegacyAttempt({
+    id: "att-r7-legacy-d",
+    userId: "r7-legacy-tariff",
+    expiresAt: new Date(t0 + CHECKOUT_ATTEMPT_TTL_MS).toISOString(),
+    createdAt: new Date(t0 - 5_000).toISOString(),
+  });
+  await provider.withProvider(async () => {
+    simulateRestart();
+    const changed = await createWebCheckout({
+      userId: "r7-legacy-tariff",
+      email: "r7-legacy-tariff@example.test",
+      locale: "de",
+      interval: "year",
+      now: t0 + 1_000,
+    });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.ok && changed.sessionId, "cs_2");
+    const rows = attemptRows("r7-legacy-tariff");
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].status, "superseded");
+    assert.equal(rows[0].close_reason, "parameters_changed");
+    assert.equal(rows[0].provider_session_id, existing.id);
+    assert.equal(rows[1].status, "ready");
+    assert.equal(rows[1].interval, "year");
+    assert.equal(rows[1].price_id, "price_year_r5");
+    assert.deepEqual(provider.expireCalls, [existing.id]);
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+  });
+});
+
+await check("R7/R6-02-E: historische failed-Zeile bleibt getrennt und blockiert keinen legitimen Neustart", async () => {
+  seedUser("r7-historical-failed");
+  const provider = createProvider();
+  const t0 = Date.now();
+  insertLegacyAttempt({
+    id: "att-r7-failed-old",
+    userId: "r7-historical-failed",
+    status: "failed",
+    expiresAt: new Date(t0 - 3_600_000).toISOString(),
+    createdAt: new Date(t0 - 7_200_000).toISOString(),
+    closedAt: new Date(t0 - 3_500_000).toISOString(),
+    closeReason: "provider_error",
+    lastError: "HTTP 503 historical",
+  });
+  await provider.withProvider(async () => {
+    simulateRestart();
+    let failed = attemptRows("r7-historical-failed")[0];
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.provider_attempts, 0);
+    assert.equal(failed.provider_result_unknown, 0);
+    assert.equal(failed.close_reason, "provider_error");
+    const fresh = await createWebCheckout({
+      userId: "r7-historical-failed",
+      email: "r7-historical-failed@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.ok && fresh.sessionId, "cs_1");
+    failed = attemptRows("r7-historical-failed")[0];
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.provider_result_unknown, 0);
+    assert.equal(attemptRows("r7-historical-failed").length, 2);
+  });
+});
+
+await check("R7/R6-03-A: alle bisherigen Abschluss- und Ablaufmeldungen werden per Status und Identität geprüft", async () => {
+  const t0 = Date.UTC(2026, 8, 3, 10, 0, 0);
+  const completeMessages = ["already complete", "already been completed", "session is complete"];
+  for (const [index, message] of completeMessages.entries()) {
+    const userId = `r7-expire-complete-${index}`;
+    resetDb();
+    seedUser(userId);
+    const provider = createProvider();
+    await provider.withProvider(async () => {
+      const created = await createWebCheckout({
+        userId,
+        email: `${userId}@example.test`,
+        locale: "de",
+        now: t0,
+      });
+      assert.equal(created.ok, true);
+      provider.markCompleted("cs_1", "paid");
+      provider.setOnExpire((id) =>
+        id === "cs_1"
+          ? jsonResponse({ error: { code: "invalid_request", message } }, 400)
+          : null,
+      );
+      const blocked = await createWebCheckout({
+        userId,
+        email: `${userId}@example.test`,
+        locale: "de",
+        couponId: "coupon_conv_r5",
+        now: t0 + 1_000,
+      });
+      assert.equal(blocked.ok, false, `Abschlussmeldung ${message} darf nicht freigeben`);
+      assert.equal(!blocked.ok && blocked.code, "expiry_failed");
+      const rows = attemptRows(userId);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].status, "expiring");
+      assert.equal(rows[0].close_reason, "provider_completed");
+      assert.equal(rows[0].last_error, "session_completed_reconciliation_required");
+      assert.equal(rows[0].provider_result_unknown, 0);
+      assert.equal(provider.createKeys.length, 1);
+      assert.equal(provider.distinctKeys(), 1);
+      assert.equal(provider.uniqueSessions(), 1);
+      assert.equal(provider.expireCalls.length, 1);
+      assert.equal(subscriptionRow(userId)!.status, "pending");
+      assert.equal(subscriptionRow(userId)!.provider_subscription_id, null);
+      assert.equal(outboxCount(), 0);
+    });
+  }
+  const expiredMessages = ["already expired", "session is expired"];
+  for (const [index, message] of expiredMessages.entries()) {
+    const userId = `r7-expire-expired-${index}`;
+    resetDb();
+    seedUser(userId);
+    const provider = createProvider();
+    await provider.withProvider(async () => {
+      const created = await createWebCheckout({
+        userId,
+        email: `${userId}@example.test`,
+        locale: "de",
+        now: t0,
+      });
+      assert.equal(created.ok, true);
+      provider.session("cs_1")!.expired = true;
+      provider.setOnExpire((id) =>
+        id === "cs_1"
+          ? jsonResponse({ error: { code: "invalid_request", message } }, 400)
+          : null,
+      );
+      const changed = await createWebCheckout({
+        userId,
+        email: `${userId}@example.test`,
+        locale: "de",
+        couponId: "coupon_conv_r5",
+        now: t0 + 1_000,
+      });
+      assert.equal(changed.ok, true, `bestätigter Ablauf ${message} muss freigeben`);
+      assert.equal(changed.ok && changed.sessionId, "cs_2");
+      const rows = attemptRows(userId);
+      assert.equal(rows.length, 2);
+      assert.equal(rows[0].status, "superseded");
+      assert.equal(rows[0].close_reason, "parameters_changed");
+      assert.equal(rows[0].provider_result_unknown, 0);
+      assert.equal(rows[1].status, "ready");
+      assert.equal(provider.effectiveSessions(), 1);
+      assert.equal(outboxCount(), 0);
+    });
+  }
+});
+
+await check("R7/R6-03-B: Textmuster allein gibt weder frei noch aktiviert es ein Abo", async () => {
+  seedUser("r7-text-only");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 8, 3, 11, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r7-text-only",
+      email: "r7-text-only@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.setOnExpire((id) =>
+      id === "cs_1"
+        ? jsonResponse({ error: { code: "invalid_request", message: "Session is complete" } }, 400)
+        : null,
+    );
+    const blocked = await createWebCheckout({
+      userId: "r7-text-only",
+      email: "r7-text-only@example.test",
+      locale: "de",
+      couponId: "coupon_conv_r5",
+      now: t0 + 1_000,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(!blocked.ok && blocked.code, "expiry_failed");
+    const rows = attemptRows("r7-text-only");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "expiring");
+    assert.equal(rows[0].close_reason, "parameters_changed");
+    assert.equal(rows[0].last_error, "session_status_open");
+    assert.equal(rows[0].provider_result_unknown, 1);
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(subscriptionRow("r7-text-only")!.status, "pending");
+    assert.equal(subscriptionRow("r7-text-only")!.provider_subscription_id, null);
+    assert.equal(outboxCount(), 0);
+  });
+});
+
+await check("R7/R6-03-C: abgeschlossene Sitzung mit ausstehender Zahlung blockiert ohne Abo- oder Mailwirkung", async () => {
+  seedUser("r7-payment-pending");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 8, 3, 12, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r7-payment-pending",
+      email: "r7-payment-pending@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.markCompleted("cs_1", "unpaid");
+    provider.setOnExpire((id) =>
+      id === "cs_1"
+        ? jsonResponse({ error: { code: "invalid_request", message: "Session is complete" } }, 400)
+        : null,
+    );
+    const blocked = await createWebCheckout({
+      userId: "r7-payment-pending",
+      email: "r7-payment-pending@example.test",
+      locale: "de",
+      couponId: "coupon_conv_r5",
+      now: t0 + 1_000,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(!blocked.ok && blocked.code, "expiry_failed");
+    const rows = attemptRows("r7-payment-pending");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "expiring");
+    assert.equal(rows[0].close_reason, "provider_completed");
+    assert.equal(rows[0].last_error, "session_completed_payment_pending");
+    assert.equal(rows[0].provider_result_unknown, 0);
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(subscriptionRow("r7-payment-pending")!.status, "pending");
+    assert.equal(subscriptionRow("r7-payment-pending")!.provider_subscription_id, null);
+    assert.equal(outboxCount(), 0);
+  });
+});
+
+await check("R7/R6-03-D: Fremdzuordnung einer abgeschlossenen Sitzung wird weder aktiviert noch freigegeben", async () => {
+  seedUser("r7-foreign-session");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 8, 3, 13, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r7-foreign-session",
+      email: "r7-foreign-session@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.markCompleted("cs_1", "paid");
+    provider.setOnSessionGet((id) =>
+      id === "cs_1"
+        ? jsonResponse({
+            id: "cs_1",
+            status: "complete",
+            payment_status: "paid",
+            metadata: { userId: "fremdes-konto" },
+            client_reference_id: "fremdes-konto",
+          })
+        : null,
+    );
+    provider.setOnExpire((id) =>
+      id === "cs_1"
+        ? jsonResponse({ error: { code: "invalid_request", message: "Session is complete" } }, 400)
+        : null,
+    );
+    const blocked = await createWebCheckout({
+      userId: "r7-foreign-session",
+      email: "r7-foreign-session@example.test",
+      locale: "de",
+      couponId: "coupon_conv_r5",
+      now: t0 + 1_000,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(!blocked.ok && blocked.code, "expiry_failed");
+    const rows = attemptRows("r7-foreign-session");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "expiring");
+    assert.equal(rows[0].close_reason, "parameters_changed");
+    assert.equal(rows[0].last_error, "session_identity_mismatch");
+    assert.equal(rows[0].provider_result_unknown, 1);
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(subscriptionRow("r7-foreign-session")!.status, "pending");
+    assert.equal(subscriptionRow("r7-foreign-session")!.provider_subscription_id, null);
+    assert.equal(outboxCount(), 0);
+  });
+});
+
+await check("R7/R6-03-E: parallele Recovery und verspätete/doppelte Webhooks erzeugen keine Doppelwirkung", async () => {
+  seedUser("r7-webhook-once");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 8, 3, 14, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r7-webhook-once",
+      email: "r7-webhook-once@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.markCompleted("cs_1", "paid");
+    const started = deferred<void>();
+    const release = deferred<void>();
+    let hold = true;
+    provider.setOnExpire(async (id) => {
+      if (id !== "cs_1") return null;
+      if (hold) {
+        hold = false;
+        started.resolve();
+        await release.promise;
+      }
+      return jsonResponse({ error: { code: "invalid_request", message: "Session is complete" } }, 400);
+    });
+    const recoveryA = runPaymentRecovery({
+      now: t0 + CHECKOUT_ATTEMPT_TTL_MS + 1_000,
+      batchLimit: 1,
+      ownerPrefix: "r7-rec-a",
+    });
+    await started.promise;
+    assert.ok(attemptRows("r7-webhook-once")[0].expiry_claim_owner);
+    const recoveryB = await runPaymentRecovery({
+      now: t0 + CHECKOUT_ATTEMPT_TTL_MS + 1_000,
+      batchLimit: 1,
+      ownerPrefix: "r7-rec-b",
+    });
+    assert.equal(recoveryB.checkoutAttemptsClosed, 0);
+    assert.equal(recoveryB.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(provider.expireCalls.length, 1, "zweite Recovery wartet auf Lease");
+    release.resolve();
+    const resultA = await recoveryA;
+    assert.equal(resultA.checkoutAttemptsClosed, 0);
+    assert.equal(resultA.checkoutAttemptsExpiryFailed, 1);
+    assert.equal(provider.expireCalls.length, 1);
+    let rows = attemptRows("r7-webhook-once");
+    assert.equal(rows[0].status, "expiring");
+    assert.equal(rows[0].close_reason, "provider_completed");
+    assert.equal(rows[0].last_error, "session_completed_reconciliation_required");
+    assert.equal(rows[0].expiry_attempts, 1);
+    assert.equal(rows[0].expiry_claim_owner, null);
+    assert.ok(rows[0].next_attempt_at);
+    assert.equal(subscriptionRow("r7-webhook-once")!.status, "pending");
+    assert.equal(outboxCount(), 0);
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+
+    provider.setOnSessionGet((id) =>
+      id === "cs_1"
+        ? jsonResponse({
+            id: "cs_1",
+            status: "complete",
+            payment_status: "paid",
+            customer: "cus_r7_webhook",
+            metadata: { userId: "r7-webhook-once" },
+            subscription: "sub_r7_webhook",
+          })
+        : null,
+    );
+    provider.setOnSubscriptionGet((id) =>
+      id === "sub_r7_webhook"
+        ? jsonResponse(activeSubscriptionObject("sub_r7_webhook", "cus_r7_webhook", "r7-webhook-once"))
+        : null,
+    );
+    const completionEvent = {
+      id: "evt_r7_checkout_complete",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 100,
+      data: {
+        object: {
+          id: "cs_1",
+          subscription: "sub_r7_webhook",
+          customer: "cus_r7_webhook",
+          metadata: { userId: "r7-webhook-once" },
+          payment_status: "paid",
+        },
+      },
+    };
+    const first = await applyStripeEvent(completionEvent);
+    assert.equal(first.handled, true);
+    assert.equal(first.duplicate, false);
+    assert.equal(subscriptionRow("r7-webhook-once")!.status, "active");
+    assert.equal(subscriptionRow("r7-webhook-once")!.provider_subscription_id, "sub_r7_webhook");
+    rows = attemptRows("r7-webhook-once");
+    assert.equal(rows[0].status, "completed");
+    assert.equal(rows[0].close_reason, "checkout_completed");
+    assert.equal(outboxCount(), 1);
+    const versionAfterFirst = subscriptionRow("r7-webhook-once")!.state_version;
+
+    const duplicate = await applyStripeEvent(completionEvent);
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(outboxCount(), 1, "doppelte Zustellung erzeugt keine zweite Mail");
+    assert.equal(subscriptionRow("r7-webhook-once")!.state_version, versionAfterFirst);
+    assert.equal(attemptRows("r7-webhook-once")[0].status, "completed");
+
+    const lateEvent = await applyStripeEvent({
+      ...completionEvent,
+      id: "evt_r7_checkout_complete_late",
+      created: completionEvent.created - 10,
+    });
+    assert.equal(lateEvent.duplicate, false);
+    assert.equal(outboxCount(), 1, "verspäteter Webhook erzeugt keine weitere Mail");
+    assert.equal(subscriptionRow("r7-webhook-once")!.status, "active");
+    assert.equal(subscriptionRow("r7-webhook-once")!.state_version, versionAfterFirst);
+    assert.equal(attemptRows("r7-webhook-once")[0].status, "completed");
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 0);
+    console.log(
+      `MESSUNG r7-webhook-once: abo=${subscriptionRow("r7-webhook-once")!.status} vorgang=${attemptRows("r7-webhook-once")[0].status} mails=${outboxCount()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R7/R6-03-F: Abschluss-Webhook mit ausstehender Zahlung aktiviert kein Abo und gibt nicht frei", async () => {
+  seedUser("r7-unpaid-webhook");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 8, 3, 15, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r7-unpaid-webhook",
+      email: "r7-unpaid-webhook@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.markCompleted("cs_1", "unpaid");
+    provider.setOnSubscriptionGet((id) =>
+      id === "sub_r7_unpaid"
+        ? jsonResponse({
+            id: "sub_r7_unpaid",
+            customer: "cus_r7_unpaid",
+            status: "incomplete",
+            current_period_end: Math.floor(t0 / 1000) + 30 * 86_400,
+            cancel_at_period_end: false,
+            metadata: { userId: "r7-unpaid-webhook" },
+          })
+        : null,
+    );
+    const event = await applyStripeEvent({
+      id: "evt_r7_unpaid_complete",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 100,
+      data: {
+        object: {
+          id: "cs_1",
+          subscription: "sub_r7_unpaid",
+          customer: "cus_r7_unpaid",
+          metadata: { userId: "r7-unpaid-webhook" },
+          payment_status: "unpaid",
+        },
+      },
+    });
+    assert.equal(event.handled, true);
+    assert.notEqual(subscriptionRow("r7-unpaid-webhook")!.status, "active");
+    assert.equal(outboxCount(), 0);
+    let rows = attemptRows("r7-unpaid-webhook");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "expiring", "ausstehende Zahlung gibt nicht frei");
+    assert.equal(rows[0].close_reason, "payment_pending");
+
+    provider.setOnExpire((id) =>
+      id === "cs_1"
+        ? jsonResponse({ error: { code: "invalid_request", message: "Session is complete" } }, 400)
+        : null,
+    );
+    const blocked = await createWebCheckout({
+      userId: "r7-unpaid-webhook",
+      email: "r7-unpaid-webhook@example.test",
+      locale: "de",
+      couponId: "coupon_conv_r5",
+      now: t0 + 1_000,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(!blocked.ok && blocked.code, "expiry_failed");
+    rows = attemptRows("r7-unpaid-webhook");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].close_reason, "provider_completed");
+    assert.equal(rows[0].last_error, "session_completed_payment_pending");
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.notEqual(subscriptionRow("r7-unpaid-webhook")!.status, "active");
+    assert.equal(outboxCount(), 0);
+  });
+});
+
+await check("R7/R6-03-G: unbekannte Anbieterantwort blockiert sichtbar ohne neuen Schlüssel", async () => {
+  seedUser("r7-unknown-expire");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 8, 3, 16, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r7-unknown-expire",
+      email: "r7-unknown-expire@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.setFailExpire(true);
+    const blocked = await createWebCheckout({
+      userId: "r7-unknown-expire",
+      email: "r7-unknown-expire@example.test",
+      locale: "de",
+      couponId: "coupon_conv_r5",
+      now: t0 + 1_000,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(!blocked.ok && blocked.code, "expiry_failed");
+    const rows = attemptRows("r7-unknown-expire");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "expiring");
+    assert.equal(rows[0].close_reason, "parameters_changed");
+    assert.equal(rows[0].last_error, "expire_failed");
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(subscriptionRow("r7-unknown-expire")!.status, "pending");
+    assert.equal(outboxCount(), 0);
+  });
+});
+
+await check("R7/R6-03-H: echter bestätigter Ablauf im Stub erlaubt einen legitimen Neuversuch", async () => {
+  seedUser("r7-confirmed-expiry");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 8, 3, 17, 0, 0);
+  await provider.withProvider(async () => {
+    const first = await createWebCheckout({
+      userId: "r7-confirmed-expiry",
+      email: "r7-confirmed-expiry@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(first.ok, true);
+    const next = await createWebCheckout({
+      userId: "r7-confirmed-expiry",
+      email: "r7-confirmed-expiry@example.test",
+      locale: "de",
+      now: t0 + CHECKOUT_ATTEMPT_TTL_MS + 1,
+    });
+    assert.equal(next.ok, true);
+    assert.equal(next.ok && next.sessionId, "cs_2");
+    const rows = attemptRows("r7-confirmed-expiry");
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].status, "expired");
+    assert.equal(rows[0].close_reason, "ttl_elapsed");
+    assert.equal(rows[0].last_error, null);
+    assert.equal(rows[0].provider_result_unknown, 0);
+    assert.equal(rows[1].status, "ready");
+    assert.deepEqual(provider.expireCalls, ["cs_1"]);
+    assert.equal(provider.successfulExpires(), 1);
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.uniqueSessions(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(outboxCount(), 0);
   });
 });
 

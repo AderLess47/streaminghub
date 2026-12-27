@@ -105,6 +105,16 @@ try {
   runCase(migrationBundle, roundtripDb, "r6-roundtrip-a");
   runCase(migrationBundle, roundtripDb, "r6-roundtrip-b");
   runCase(migrationBundle, path.join(workDir, "r6-interrupted.db"), "r6-interrupted");
+  // WP-01 R7: R6 -> R5 -> R7 und R7 -> R5 -> R7 ohne Schemaabbau, neue
+  // Altcode-Zeilen trotz Marker, Schutz von Claims/Sitzungen und Wiederholung.
+  const r7R6RollbackDb = path.join(workDir, "r7-r6-rollback.db");
+  runCase(migrationBundle, r7R6RollbackDb, "r7-r6-rollback-a");
+  runCase(migrationBundle, r7R6RollbackDb, "r7-r6-rollback-b");
+  runCase(migrationBundle, r7R6RollbackDb, "r7-r6-rollback-c");
+  const r7RoundtripDb = path.join(workDir, "r7-roundtrip.db");
+  runCase(migrationBundle, r7RoundtripDb, "r7-roundtrip-a");
+  runCase(migrationBundle, r7RoundtripDb, "r7-roundtrip-b");
+  runCase(migrationBundle, r7RoundtripDb, "r7-roundtrip-c");
 
   // Echter Mehrprozess-Erststart auf gemeinsamer synthetischer SQLite-Datei.
   const concurrentDb = path.join(workDir, "concurrent.db");
@@ -144,6 +154,22 @@ try {
       process.exitCode = 1;
     } else {
       console.log("  \u2713 Migration/Fallback: r5-concurrent-start (2 Prozesse)");
+    }
+  }
+
+  // WP-01 R7: zwei Prozesse starten parallel auf einem R6+R5-Zustand ohne
+  // R7-Spalte; die Altcode-Zeile wird idempotent als unbekannt erkannt.
+  const r7ParallelDb = path.join(workDir, "r7-parallel.db");
+  if (runCase(migrationBundle, r7ParallelDb, "r7-prepare")) {
+    const [r7A, r7B] = await Promise.all([
+      child(r7ParallelDb, null, "r7-concurrent-start"),
+      child(r7ParallelDb, null, "r7-concurrent-start"),
+    ]);
+    if (r7A !== 0 || r7B !== 0) {
+      console.error(`Paralleles R6->R7-Upgrade fehlgeschlagen: A=${r7A} B=${r7B}`);
+      process.exitCode = 1;
+    } else {
+      console.log("  \u2713 Migration/Fallback: r7-concurrent-start (2 Prozesse)");
     }
   }
 

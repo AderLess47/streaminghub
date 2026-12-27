@@ -246,6 +246,9 @@ function migrateLocked(db: DatabaseSync) {
   addColumn(db, "checkout_attempts", "expiry_claim_expires_at", "TEXT");
   addColumn(db, "checkout_attempts", "next_attempt_at", "TEXT");
   addColumn(db, "checkout_attempts", "auto_retry_exhausted", "INTEGER NOT NULL DEFAULT 0");
+  // WP-01 R7: Additive Herkunftsspalte. Bestehende R5-/R6-Zeilen erhalten
+  // den Default 'legacy'; nur R7-Nachfolger schreiben ausdrücklich 'r7'.
+  addColumn(db, "checkout_attempts", "attempt_origin", "TEXT NOT NULL DEFAULT 'legacy'");
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_checkout_attempt_recovery ON checkout_attempts(status, next_attempt_at, expiry_claim_expires_at, created_at)",
   );
@@ -279,6 +282,27 @@ function migrateLocked(db: DatabaseSync) {
       new Date().toISOString(),
     );
   }
+
+  // WP-01 R7/R6-02: Auch nach gesetztem Marker können neue offene Altcode-
+  // Zeilen entstehen (R6 -> R5 -> R7 oder R7 -> R5 -> R7 ohne Schemaabbau).
+  // Deren provider_attempts=0 stammt aus Spaltendefaults und beweist keinen
+  // unterbliebenen Anbieteraufruf. Deshalb läuft diese konservative Erkennung
+  // bei JEDEM Start, unabhängig vom Marker, idempotent und ohne laufende
+  // Claims oder gültige Sitzungen anzutasten. R7-Zeilen sind über
+  // attempt_origin='r7' ausgenommen; live gehaltene Claims werden nicht
+  // umgedeutet.
+  const r7Now = new Date().toISOString();
+  db.prepare(
+    `UPDATE checkout_attempts
+     SET provider_attempts = CASE WHEN provider_attempts = 0 THEN 1 ELSE provider_attempts END,
+         provider_result_unknown = 1
+     WHERE attempt_origin <> 'r7'
+       AND provider_session_id IS NULL
+       AND status IN ('creating', 'expiring')
+       AND (provider_attempts = 0 OR provider_result_unknown = 0)
+       AND NOT (claim_owner IS NOT NULL AND claim_expires_at IS NOT NULL AND claim_expires_at > ?)
+       AND NOT (expiry_claim_owner IS NOT NULL AND expiry_claim_expires_at IS NOT NULL AND expiry_claim_expires_at > ?)`,
+  ).run(r7Now, r7Now);
 
   // WP-01 R5: Offene Checkout-Vorgänge beim Start abgleichen. Ein noch
   // gültiger Vorgang mit unverändertem Abo bleibt erhalten (Neustart setzt

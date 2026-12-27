@@ -730,3 +730,29 @@ ohne Sitzungs-ID konservativ als versucht und unbekannt markiert. Bereits in
 R5 als `failed`/`provider_error` abgeschlossene Zeilen werden nicht
 automatisch reaktiviert; ihr Anbieterzustand ist bei Bedarf extern
 abzustimmen (siehe WP-01 R6 Übergabe).
+
+**Checkout-Vorgänge (WP-01 R7):** Vor jedem externen Erstellungsaufruf wird
+atomar `provider_attempts` erhöht und `provider_result_unknown=1` gesetzt.
+Nur eine eindeutige Ablehnung des allerersten Versuchs darf den Vorgang als
+`failed` freigeben; jede spätere Ablehnung (auch 400/401/403) lässt einen
+möglichen früheren Erfolg offen und bleibt bis zur Klärung an denselben
+Schlüssel gebunden. Die additive Spalte `checkout_attempts.attempt_origin`
+unterscheidet ausdrücklich von R7 angelegte Zeilen (`r7`) von Altcode-Zeilen
+(`legacy`). Bei jedem Start werden offene `legacy`-Zeilen ohne Sitzungs-ID
+konservativ als versucht/unbekannt markiert, auch wenn der R6-Marker bereits
+gesetzt ist und R5-Code später auf demselben Schema neue Zeilen schrieb;
+R7-Zeilen, gültige Sitzungen und laufende Claims bleiben dabei unberührt.
+Historische `failed`-Zeilen werden nicht reaktiviert.
+
+Für Ablauf und Abschluss werden drei Zustände getrennt: bestätigt abgelaufen,
+bestätigt abgeschlossen und ungeklärt. Textmuster wie `Session is complete`
+sind nur ein Hinweis auf eine zusätzliche Status-/Identitätsprüfung per
+`GET /v1/checkout/sessions/<id>` (Sitzungs-ID, Konto zugeordnet, Status,
+Zahlungsstatus). Ein möglicher Abschluss blockiert als `expiring` mit
+`close_reason='provider_completed'` und `last_error`
+`session_completed_reconciliation_required` bzw.
+`session_completed_payment_pending`; er gibt weder frei noch aktiviert er ein
+Abo oder mailt. Erst ein vertrauenswürdiger Webhook oder Abgleich mit aktivem
+Abo schließt den Vorgang. Ein bestätigter Ablauf im Anbieterstatus erlaubt
+einen legitimen Neuversuch. Bei ausstehender Zahlung (`payment_status=unpaid`)
+schließt auch der Webhook-/Reconcile-Pfad den Vorgang nicht freigebend.
