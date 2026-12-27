@@ -865,9 +865,14 @@ export const de = {
       updated: "Aktualisiert",
       setStatus: "Status setzen",
       statusUpdated: "Abonnementstatus aktualisiert.",
+      statusUpdatedGranted: "Abonnementstatus auf active gesetzt; Laufzeit bis {until} gewährt (30 Tage).",
+      confirmStatus: "Abonnementstatus wirklich auf „{status}“ ändern?",
+      confirmActiveGrant: "Status auf active setzen und 30 Tage Laufzeit bis {until} gewähren?",
+      confirmActiveKeep: "Status auf active setzen? Die laufende Periode bis {until} bleibt erhalten.",
+      grantNote: "Bei Status active ohne gültige Periode werden 30 Tage ab jetzt gewährt (auch bei Store-Abos).",
       empty: "Keine Abonnements vorhanden.",
       note:
-        "Manuelle Statusänderungen sind für die Amazon-Store-Abstimmung und Supportfälle gedacht und werden im Audit-Protokoll erfasst.",
+        "Manuelle Statusänderungen sind für die Amazon-Store-Abstimmung und Supportfälle gedacht und werden im Audit-Protokoll erfasst. Support und Admin dürfen den Status setzen; bei active ohne gültige Periode werden 30 Tage ab jetzt gewährt.",
     },
     pairing: {
       title: "Aktivierungscodes",

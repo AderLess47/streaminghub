@@ -27,9 +27,13 @@ export function parsePage(
 }
 
 /**
- * Baut ein LIKE-Muster. Platzhalter aus der Eingabe werden entfernt, damit ein
- * Suchbegriff wie "100%" nicht die ganze Tabelle trifft.
+ * Baut ein LIKE-Muster mit ESCAPE '\\'. Platzhalter aus der Eingabe werden
+ * maskiert statt entfernt, damit "100%", "a_b" und Backslashes als Literale
+ * gesucht werden. Die Abfragen müssen `LIKE ? ESCAPE '\\'` verwenden.
  */
 export function likeTerm(query: string) {
-  return `%${query.replace(/[%_]/g, "")}%`;
+  const escaped = query.replace(/[\\%_]/g, "\\$&");
+  return `%${escaped}%`;
 }
+
+export const LIKE_ESCAPE_SQL = "ESCAPE '\\'";

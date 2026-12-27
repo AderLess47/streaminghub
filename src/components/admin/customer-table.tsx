@@ -1,7 +1,4 @@
-"use client";
-
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmSubmitButton } from "@/components/confirm-submit-button";
 import { Icon } from "@/components/icons";
 import { Pager } from "@/components/pager";
@@ -10,7 +7,6 @@ import { Badge } from "@/components/ui";
 import type { Dictionary } from "@/i18n/de";
 import {
   resetCustomerMfaAction,
-  searchCustomersAction,
   toggleCustomerDisabledAction,
   updateCustomerRoleAction,
 } from "@/lib/actions/admin";
@@ -27,6 +23,11 @@ export type CustomerRow = {
   disabled: boolean;
 };
 
+/**
+ * Kundentabelle: Filterung, Trefferzahl, Sortierung und Blätterung kommen
+ * vollständig vom Server. Das Suchformular ist ein normaler GET-Aufruf ohne
+ * `page`, damit ein Filterwechsel immer auf Seite 1 beginnt.
+ */
 export function CustomerTable({
   rows,
   dictionary,
@@ -38,10 +39,9 @@ export function CustomerTable({
   rows: CustomerRow[];
   dictionary: Dictionary;
   initialQuery: string;
-  /** Gesamtzahl der Konten; ist sie größer als die geladene Liste, sucht der Server mit. */
+  /** Gefilterte Gesamtzahl der Treffer. */
   total: number;
   locale: string;
-  /** Blätterung der ungefilterten Liste (Zahlen ohne Suchbegriff). */
   pager: {
     page: number;
     pages: number;
@@ -51,100 +51,45 @@ export function CustomerTable({
     pageLabel: string;
   };
 }) {
-  const truncated = total > rows.length;
   const t = dictionary;
   const de = locale !== "en";
-  const [query, setQuery] = useState(initialQuery);
-  const [remote, setRemote] = useState<CustomerRow[]>([]);
-  const [searching, setSearching] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
 
-  const needle = query.trim().toLowerCase();
-
-  // Reicht die geladene Liste nicht aus (mehr Konten in der Datenbank), fragt der
-  // Server nach den übrigen Treffern – entprellt, damit nicht jeder Tastendruck zählt.
-  useEffect(() => {
-    if (!truncated || needle.length < 2) {
-      setRemote([]);
-      setSearching(false);
-      return;
-    }
-    let cancelled = false;
-    setRemote([]);
-    setSearching(true);
-    const timer = setTimeout(async () => {
-      try {
-        const found = await searchCustomersAction(needle);
-        if (!cancelled) setRemote(found);
-      } finally {
-        if (!cancelled) setSearching(false);
-      }
-    }, 300);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [needle, truncated]);
-
-  const visible = useMemo(() => {
-    if (!needle) return rows;
-    const local = rows.filter(
-      (row) =>
-        row.email.toLowerCase().includes(needle) || row.displayName.toLowerCase().includes(needle),
-    );
-    if (!truncated) return local;
-    const seen = new Set(local.map((row) => row.id));
-    return [...local, ...remote.filter((row) => !seen.has(row.id))];
-  }, [rows, needle, remote, truncated]);
-
-  // Der Filter steht in der Adresse, damit ein Neuladen ihn behält – ohne Navigation.
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    if (needle) url.searchParams.set("q", needle);
-    else url.searchParams.delete("q");
-    window.history.replaceState(null, "", url);
-  }, [needle]);
-
-  const summary = needle
-    ? t.ui.resultsFor.replace("{count}", String(visible.length)).replace("{query}", query.trim())
-    : truncated
+  const summary = initialQuery
+    ? t.ui.resultsFor.replace("{count}", String(total)).replace("{query}", initialQuery)
+    : total > rows.length
       ? t.ui.resultsOfTotal.replace("{count}", String(rows.length)).replace("{total}", String(total))
-      : t.ui.resultsAll.replace("{count}", String(rows.length));
+      : t.ui.resultsAll.replace("{count}", String(total));
 
   return (
     <>
       <form
         role="search"
         aria-label={t.admin.customers.search}
+        action="/admin/customers"
+        method="get"
         className="flex flex-wrap items-center gap-2"
-        onSubmit={(event) => event.preventDefault()}
       >
         <input
-          ref={inputRef}
           type="search"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          name="q"
+          defaultValue={initialQuery}
           placeholder={t.admin.customers.search}
           className="field max-w-sm"
           aria-label={t.admin.customers.search}
           aria-describedby="customers-result-summary"
         />
-        {needle ? (
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => {
-              setQuery("");
-              inputRef.current?.focus();
-            }}
-          >
+        <button type="submit" className="btn btn-outline btn-sm">
+          {t.admin.customers.search}
+        </button>
+        {initialQuery ? (
+          <Link href="/admin/customers" className="btn btn-ghost btn-sm">
             {t.admin.customers.clearFilter}
-          </button>
+          </Link>
         ) : null}
       </form>
 
       <p id="customers-result-summary" role="status" className="text-[0.7rem] text-muted">
-        {searching ? `${summary} · ${t.ui.loading}` : summary}
+        {summary}
       </p>
 
       <ScrollRegion
@@ -165,7 +110,7 @@ export function CustomerTable({
             </tr>
           </thead>
           <tbody>
-            {visible.map((row) => (
+            {rows.map((row) => (
               <tr key={row.id}>
                 <td className="max-w-[14rem]">
                   <Link
@@ -278,7 +223,7 @@ export function CustomerTable({
                 </td>
               </tr>
             ))}
-            {visible.length === 0 ? (
+            {rows.length === 0 ? (
               <tr>
                 <td colSpan={6} className="py-6 text-center text-xs text-muted">
                   {t.ui.noResults}
@@ -291,7 +236,7 @@ export function CustomerTable({
 
       {/* Bis 1280px passt die Tabelle nicht in den Inhaltsbereich; dort stehen die Konten als Karten. */}
       <ul className="grid gap-3 md:grid-cols-2 xl:hidden">
-        {visible.map((row) => (
+        {rows.map((row) => (
           <li key={row.id} className="card p-4">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
@@ -405,25 +350,21 @@ export function CustomerTable({
             </div>
           </li>
         ))}
-        {visible.length === 0 ? (
+        {rows.length === 0 ? (
           <li className="card p-6 text-center text-xs text-muted">{t.ui.noResults}</li>
         ) : null}
       </ul>
 
-      {/* Bei aktiver Suche ist die Trefferliste bereits vollständig (inklusive der
-          nachgeladenen Treffer), deshalb entfällt dann die Blätterung. */}
-      {needle ? null : (
-        <Pager
-          basePath="/admin/customers"
-          params={{}}
-          page={pager.page}
-          pages={pager.pages}
-          total={pager.total}
-          previousLabel={pager.previousLabel}
-          nextLabel={pager.nextLabel}
-          pageLabel={pager.pageLabel}
-        />
-      )}
+      <Pager
+        basePath="/admin/customers"
+        params={{ q: initialQuery || undefined }}
+        page={pager.page}
+        pages={pager.pages}
+        total={pager.total}
+        previousLabel={pager.previousLabel}
+        nextLabel={pager.nextLabel}
+        pageLabel={pager.pageLabel}
+      />
     </>
   );
 }

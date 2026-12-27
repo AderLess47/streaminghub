@@ -51,9 +51,12 @@ export function runMaintenance() {
 const MAINTENANCE_KEY = "maintenance_mode";
 
 /**
- * Schaltet die öffentliche Website auf die Wartungsseite. Dashboard, Admin,
- * Statusseite und API bleiben erreichbar, damit Support und Betrieb arbeiten
- * können. Standard ist aus.
+ * Schaltet die öffentliche Website auf die Wartungsseite. Der genaue
+ * Zugangsvertrag steht in `maintenance-paths.ts`: gesperrt sind öffentliche
+ * Marketing-/Infoseiten; erreichbar bleiben Admin (inkl. Login/MFA), Status,
+ * API/Webhooks, App-Download, Dashboard, Auth-Flows und Rechtsseiten. Personal
+ * mit vollständiger Sitzung sowie ausstehende MFA-Sitzungen werden dort
+ * berücksichtigt. Standard ist aus.
  */
 export function isMaintenanceModeEnabled(): boolean {
   try {

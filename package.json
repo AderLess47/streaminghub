@@ -96,7 +96,8 @@
     "retention:purge": "node scripts/contact-retention.mjs",
     "retention:audit": "node scripts/audit-retention.mjs",
     "maintenance:db": "node scripts/db-maintenance.mjs",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test:admin-maintenance": "node scripts/run-admin-hardening-tests.mjs"
   },
   "dependencies": {
     "next": "^15.5.29",
@@ -121,7 +122,6 @@
     "sharp": "^0.35.5"
   },
   "allowScripts": {
-    "@tailwindcss/oxide@4.1.14": true,
-    "sharp@0.34.5": true
+    "@tailwindcss/oxide@4.1.14": true
   }
 }
