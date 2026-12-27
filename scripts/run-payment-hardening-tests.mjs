@@ -83,16 +83,17 @@ try {
 
   // Echter Mehrprozess-Erststart auf gemeinsamer synthetischer SQLite-Datei.
   const concurrentDb = path.join(workDir, "concurrent.db");
-  const child = () =>
+  const child = (databasePath = concurrentDb, syncAt = null) =>
     new Promise((resolveChild) => {
       const proc = spawn(process.execPath, [migrationBundle], {
         cwd: repoRoot,
         stdio: "inherit",
         env: {
           ...process.env,
-          DATABASE_PATH: concurrentDb,
+          DATABASE_PATH: databasePath,
           NODE_ENV: "test",
           WP01_MIGRATION_CASE: "concurrent-start",
+          ...(syncAt ? { WP01_MIGRATION_SYNC_AT: String(syncAt) } : {}),
         },
       });
       proc.on("exit", (code) => resolveChild(code ?? 1));
@@ -103,6 +104,27 @@ try {
     process.exitCode = 1;
   } else {
     console.log("  \u2713 Migration/Fallback: concurrent-start (2 Prozesse)");
+  }
+
+  // R4/R3-04: gezielt synchronisierte Startpaare auf frischen Datenbanken.
+  // Beide Prozesse warten bis zum selben Millisekunden-Zeitpunkt und starten
+  // dann gleichzeitig; jeder Prozess prüft Marker, Spalten, Integrität und FK.
+  const SYNC_PAIRS = 10;
+  let syncFailedPairs = 0;
+  for (let index = 0; index < SYNC_PAIRS; index++) {
+    const syncDb = path.join(workDir, `sync-${index}.db`);
+    const target = Date.now() + 250 + (index % 5) * 20;
+    const [a, b] = await Promise.all([child(syncDb, target), child(syncDb, target)]);
+    if (a !== 0 || b !== 0) {
+      syncFailedPairs++;
+      console.error(`Synchronisiertes Startpaar ${index} fehlgeschlagen: A=${a} B=${b}`);
+    }
+  }
+  if (syncFailedPairs > 0) {
+    console.error(`Synchronisierte Erststarts: ${syncFailedPairs}/${SYNC_PAIRS} Paare fehlgeschlagen`);
+    process.exitCode = 1;
+  } else {
+    console.log(`  \u2713 Migration/Fallback: synchronized-start (${SYNC_PAIRS} Paare, 0 Fehler)`);
   }
 } finally {
   rmSync(workDir, { recursive: true, force: true });

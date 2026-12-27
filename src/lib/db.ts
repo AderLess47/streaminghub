@@ -18,21 +18,123 @@ type GlobalCache = typeof globalThis & {
 
 const globalCache = globalThis as GlobalCache;
 
+/**
+ * R4/R3-04: Gebündelte, nebenläufigkeitssichere Erstinitialisierung.
+ *
+ * Jeder Versuch öffnet eine eigene Verbindung, setzt busy_timeout,
+ * foreign_keys und WAL und führt Basis-DDL plus Migration in genau einer
+ * BEGIN-IMMEDIATE-Transaktion aus. Scheitert ein Versuch an einer realen
+ * Sperre (SQLite primary code 5/6), wird die Verbindung geschlossen und der
+ * gesamte Versuch begrenzt wiederholt. Andere Fehler werden sofort geworfen.
+ * Erst eine vollständig initialisierte Verbindung landet im Cache.
+ */
+const INIT_BUSY_TIMEOUT_MS = 1000;
+const INIT_MAX_ATTEMPTS = 6;
+const INIT_BACKOFF_BASE_MS = 50;
+const INIT_BACKOFF_MAX_MS = 400;
+
+class RetryableInitError extends Error {
+  readonly code = "ERR_SQLITE_ERROR";
+  readonly errcode = 5;
+}
+
+function isRetryableInitError(error: unknown): boolean {
+  if (error instanceof RetryableInitError) return true;
+  const candidate = error as { code?: string; errcode?: number } | null;
+  if (!candidate || candidate.code !== "ERR_SQLITE_ERROR" || typeof candidate.errcode !== "number") {
+    return false;
+  }
+  // Primärer SQLite-Fehlercode in den unteren 8 Bit (BUSY=5, LOCKED=6).
+  const primary = candidate.errcode & 0xff;
+  return primary === 5 || primary === 6;
+}
+
+function initRetryDelayMs(attempt: number): number {
+  const base = Math.min(INIT_BACKOFF_BASE_MS * 2 ** (attempt - 1), INIT_BACKOFF_MAX_MS);
+  return base + Math.floor(Math.random() * 25);
+}
+
+function sleepSync(ms: number) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function initializeDatabase(): DatabaseSync {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= INIT_MAX_ATTEMPTS; attempt++) {
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(env.databasePath);
+      db.exec(`PRAGMA busy_timeout = ${INIT_BUSY_TIMEOUT_MS};`);
+      db.exec("PRAGMA foreign_keys = ON;");
+      // WAL ist persistent, muss aber vor der Transaktion gesetzt und geprüft
+      // werden. Eine parallele Umstellung kann vorübergehend "delete" oder
+      // BUSY liefern; beides wird als Sperrversuch behandelt und wiederholt.
+      db.exec("PRAGMA journal_mode = WAL;");
+      const mode = db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined;
+      if (String(mode?.journal_mode ?? "").toLowerCase() !== "wal") {
+        throw new RetryableInitError(`WAL nicht aktiv (${String(mode?.journal_mode)})`);
+      }
+      const fk = db.prepare("PRAGMA foreign_keys").get() as { foreign_keys?: number } | undefined;
+      if (Number(fk?.foreign_keys) !== 1) {
+        throw new RetryableInitError("foreign_keys nicht aktiv");
+      }
+
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        // Idempotente Basis-DDL und alle Spalten-/Marker-/Datenmigrationen
+        // laufen unter derselben Schreibsperre. Ein wartender Prozess liest
+        // Marker erst NACH BEGIN IMMEDIATE und sieht keinen halben Stand.
+        db.exec(SCHEMA_SQL);
+        migrateLocked(db);
+        db.exec("COMMIT");
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // Transaktion war bereits zurückgerollt.
+        }
+        throw error;
+      }
+      return db;
+    } catch (error) {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // Verbindung bereits geschlossen.
+        }
+      }
+      lastError = error;
+      if (!isRetryableInitError(error)) throw error;
+      if (attempt >= INIT_MAX_ATTEMPTS) {
+        throw new Error(
+          `Datenbankinitialisierung nach ${INIT_MAX_ATTEMPTS} Versuchen wegen anhaltender Sperre fehlgeschlagen: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          { cause: error },
+        );
+      }
+      const delay = initRetryDelayMs(attempt);
+      if (process.env.WP01_DB_INIT_TRACE === "1") {
+        console.error(
+          `[db-init] Versuch ${attempt}/${INIT_MAX_ATTEMPTS} fehlgeschlagen (${
+            error instanceof Error ? error.message : String(error)
+          }); Wiederholung in ${delay} ms`,
+        );
+      }
+      sleepSync(delay);
+    }
+  }
+  throw lastError;
+}
+
 export function getDb(): DatabaseSync {
   if (globalCache.__streaminghubDb) return globalCache.__streaminghubDb;
 
   const dir = path.dirname(env.databasePath);
   fs.mkdirSync(dir, { recursive: true });
 
-  const db = new DatabaseSync(env.databasePath);
-  // Set the lock wait before the initial schema/migration writes. Next.js build
-  // workers can otherwise race while creating the database during prerendering.
-  db.exec("PRAGMA busy_timeout = 10000;");
-  // Idempotente Basis-DDL. Alle Spalten-/Marker-Entscheidungen laufen danach
-  // innerhalb einer einzigen BEGIN-IMMEDIATE-Transaktion (siehe migrate()).
-  db.exec(SCHEMA_SQL);
-  migrate(db);
-
+  const db = initializeDatabase();
   globalCache.__streaminghubDb = db;
   globalCache.__streaminghubStatements = new Map();
   return db;
@@ -58,25 +160,8 @@ function addColumn(db: DatabaseSync, table: string, name: string, definition: st
 /**
  * Additive migrations for databases created before a column existed.
  * `CREATE TABLE IF NOT EXISTS` does not alter existing tables.
+ * Läuft ausschließlich innerhalb der Initialisierungstransaktion.
  */
-function migrate(db: DatabaseSync) {
-  // WP-01 R2: Marker und Spalten werden erst NACH der Schreibsperre gelesen.
-  // Ein wartender Prozess sieht damit nie einen veralteten Schema-Stand aus
-  // der Zeit vor BEGIN IMMEDIATE. Die komplette Migration ist eine Transaktion.
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    migrateLocked(db);
-    db.exec("COMMIT");
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Transaktion war bereits zurückgerollt.
-    }
-    throw error;
-  }
-}
-
 function migrateLocked(db: DatabaseSync) {
   const outboxAdditions: [string, string][] = [
     ["provider_id", "TEXT"],

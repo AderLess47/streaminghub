@@ -10,6 +10,16 @@ const mode = process.env.WP01_MIGRATION_CASE ?? "";
 const databasePath: string = process.env.DATABASE_PATH ?? "";
 if (!databasePath) throw new Error("DATABASE_PATH fehlt");
 
+// R4/R3-04: Optionale gemeinsame Startzeit für synchronisierte Mehrprozess-
+// Prüfungen. Beide Prozesse warten bis zum selben Zeitpunkt und treffen dann
+// ohne weitere Abstimmung auf die frische bzw. bestehende Datenbank.
+const syncAt = Number(process.env.WP01_MIGRATION_SYNC_AT ?? "");
+if (Number.isFinite(syncAt) && syncAt > Date.now()) {
+  while (Date.now() < syncAt) {
+    // kontrolliertes Warten für den Startzeitpunkt
+  }
+}
+
 function createOldSchema() {
   const db = new DatabaseSync(databasePath);
   db.exec(`

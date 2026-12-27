@@ -7,9 +7,8 @@ export const SCHEMA_SQL = `
 -- Indexes on columns added by migrate() (e.g. customer_playlists.device_id,
 -- outbox_emails.provider_id) are created inside migrate() after the column exists;
 -- otherwise CREATE INDEX fails on an old database before migrate() can run.
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
+-- PRAGMAs (busy_timeout, WAL, foreign_keys) setzt die Verbindungs-
+-- initialisierung in db.ts bzw. scripts/init-db.mjs vor der Transaktion.
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
