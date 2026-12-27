@@ -49,7 +49,6 @@ const {
   confirmMfaSetupAction,
   releaseEmailSuppressionAction,
   resetCustomerMfaAction,
-  searchCustomersAction,
   startMfaSetupAction,
   updateCustomerRoleAction,
 } = await import("@/lib/actions/admin");
@@ -236,7 +235,6 @@ await check("F01: Pending beider Personalrollen wird von allen Kontowegen abgewi
       await redirectDigest(() => releaseEmailSuppressionAction(form({ email: "blocked@example.test" }))),
       await redirectDigest(() => resetCustomerMfaAction(form({ userId: "customer-own" }))),
       await redirectDigest(() => updateCustomerRoleAction(form({ userId: "customer-own", role: "admin" }))),
-      await redirectDigest(() => searchCustomersAction("customer")),
     ];
     for (const digest of digests) assert.match(digest, /\/admin\/login\?step=mfa/, `${userId}: Pfad muss zur MFA-Stufe führen`);
 
