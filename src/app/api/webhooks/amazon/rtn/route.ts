@@ -18,6 +18,8 @@ import {
   recordNotification,
 } from "@/lib/amazon-subscriptions";
 import { env, isAmazonIapConfigured } from "@/lib/env";
+import { BODY_LIMITS, readBodyText } from "@/lib/http-limits";
+import { deliverOutboxMail } from "@/lib/mail";
 
 export const runtime = "nodejs";
 
@@ -33,7 +35,14 @@ export async function POST(request: Request) {
     );
   }
 
-  const parsed = parseSnsEnvelope(await request.text());
+  let rawBody: string;
+  try {
+    // Rohe Bytes einmal lesen; die SNS-Signatur bezieht sich auf exakt diesen Text.
+    rawBody = await readBodyText(request, BODY_LIMITS.WEBHOOK_SNS);
+  } catch {
+    return json({ error: { code: "invalid_request", message: "Ungültige SNS-Nachricht." } }, { status: 400 });
+  }
+  const parsed = parseSnsEnvelope(rawBody);
   if (!parsed.ok) {
     return json({ error: { code: "invalid_request", message: "Ungültige SNS-Nachricht." } }, { status: 400 });
   }
@@ -105,8 +114,9 @@ export async function POST(request: Request) {
 
   if (!result.ok) {
     if (result.code === "canceled") {
-      applyCanceledReceipt({ userId: row.user_id, receiptId: row.receipt_id });
+      const outboxId = applyCanceledReceipt({ userId: row.user_id, receiptId: row.receipt_id });
       recordNotification(row.user_id, row.receipt_id, message.notificationType);
+      await deliverOutboxMail(outboxId, 1);
       return json({ ok: true, status: "canceled" });
     }
     // 200 on purpose: a permanently invalid receipt must not make SNS retry for
@@ -116,7 +126,7 @@ export async function POST(request: Request) {
   }
 
   const state = receiptState(result.receipt);
-  applyVerifiedReceipt({
+  const outboxId = applyVerifiedReceipt({
     userId: row.user_id,
     appUserId: row.app_user_id,
     receipt: result.receipt,
@@ -124,6 +134,7 @@ export async function POST(request: Request) {
     rawResponse: null,
   });
   recordNotification(row.user_id, row.receipt_id, message.notificationType);
+  await deliverOutboxMail(outboxId, 1);
 
   return json({ ok: true, status: state.status });
 }

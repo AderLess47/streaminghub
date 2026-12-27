@@ -36,6 +36,7 @@ const PAYMENT_EVENT_TYPES = [
 
 const PAYMENT_EVENT_SQL = `SELECT 1 AS paid FROM subscription_events
    WHERE user_id = ? AND event_type IN (${PAYMENT_EVENT_TYPES.map(() => "?").join(", ")})
+     AND (processed_at IS NOT NULL OR processing_state = 'legacy')
    LIMIT 1`;
 
 export type TrialRejection =

@@ -12,7 +12,7 @@ export type MailKind =
   | "subscription"
   | "system";
 
-type QueuedMail = {
+export type QueuedMail = {
   to: string;
   subject: string;
   text: string;
@@ -53,27 +53,70 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /* --------------------------------- sending -------------------------------- */
 
-export async function sendMail(
+/**
+ * Schreibt einen Mailauftrag nur in die Outbox (keine Netzwerkaufrufe).
+ * Innerhalb einer Datenbanktransaktion nutzbar, damit fachliche Änderung,
+ * Outbox-Auftrag und Ereignisabschluss gemeinsam committet oder verworfen
+ * werden. `dedupeKey` verhindert doppelte Aufträge über den Unique-Index.
+ */
+export function enqueueMailSync(
   mail: QueuedMail,
-  options: { maxAttempts?: number } = {},
-): Promise<DeliveryResult> {
+  options: { dedupeKey?: string | null; correlationId?: string | null } = {},
+): { id: string; inserted: boolean } {
   const id = randomToken(9);
-  run(
-    `INSERT INTO outbox_emails (id, to_email, subject, body_text, kind, status, created_at)
-     VALUES (?, ?, ?, ?, ?, 'queued', ?)`,
+  const dedupeKey = options.dedupeKey ?? null;
+  if (dedupeKey) {
+    const existing = get<{ id: string }>(
+      `SELECT id FROM outbox_emails WHERE dedupe_key = ?`,
+      dedupeKey,
+    );
+    if (existing) return { id: existing.id, inserted: false };
+  }
+  const inserted = run(
+    `INSERT OR IGNORE INTO outbox_emails
+       (id, to_email, subject, body_text, kind, status, created_at, dedupe_key, correlation_id)
+     VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
     id,
     mail.to,
     mail.subject,
     mail.text,
     mail.kind,
     nowIso(),
+    dedupeKey,
+    options.correlationId ?? null,
   );
+  if (Number(inserted.changes ?? 0) === 1) return { id, inserted: true };
+  if (dedupeKey) {
+    const existing = get<{ id: string }>(
+      `SELECT id FROM outbox_emails WHERE dedupe_key = ?`,
+      dedupeKey,
+    );
+    if (existing) return { id: existing.id, inserted: false };
+  }
+  return { id, inserted: false };
+}
 
+/** Zustellung eines bereits persistierten Outbox-Auftrags (außerhalb von DB-Transaktionen). */
+export async function deliverOutboxMail(
+  id: string | null | undefined,
+  maxAttempts = MAX_ATTEMPTS,
+): Promise<DeliveryResult> {
+  if (!id) return { delivered: false, queued: false, id: "", reason: "provider_error" };
   if (!isEmailConfigured()) {
     return { delivered: false, queued: true, id, reason: "email_not_configured" };
   }
+  return deliver(id, maxAttempts);
+}
 
-  return deliver(id, options.maxAttempts);
+export async function sendMail(
+  mail: QueuedMail,
+  options: { maxAttempts?: number } = {},
+): Promise<DeliveryResult> {
+  const row = enqueueMailSync(mail);
+  if (!isEmailConfigured()) {
+    return { delivered: false, queued: true, id: row.id, reason: "email_not_configured" };
+  }
+  return deliver(row.id, options.maxAttempts);
 }
 
 /** Re-attempt delivery of an outbox entry (admin action). */

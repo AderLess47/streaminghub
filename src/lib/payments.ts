@@ -1,5 +1,5 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { get, nowIso, run } from "./db";
+import { get, nowIso, run, transaction } from "./db";
 import { freeDeviceLimit, revokeDevicesOverLimit } from "./device-access";
 import { env, isBillingConfigured } from "./env";
 import {
@@ -7,7 +7,8 @@ import {
   paymentFailedSupportNotice,
   paymentRecoveredMail,
   purchaseConfirmationMail,
-  sendMail,
+  deliverOutboxMail,
+  enqueueMailSync,
   storeSubscriptionEndedMail,
   storeSubscriptionRefundedMail,
   subscriptionEndedMail,
@@ -22,13 +23,6 @@ import {
 // Weiterhin von hier exportiert, damit bestehende Importe unverändert bleiben.
 export { PREMIUM_PLAN_ID, PREMIUM_PRICE_EUR };
 
-/**
- * Mails aus Zahlungs-Webhooks und Bestätigungsrouten: genau ein Zustellversuch,
- * damit Stripe/Svix innerhalb ihres Zeitfensters eine Antwort erhalten. Der
- * Ausgang behält die Nachricht und der Admin kann sie erneut senden.
- */
-const sendWebhookMail = (mail: Parameters<typeof sendMail>[0]) =>
-  sendMail(mail, { maxAttempts: 1 });
 const STRIPE_TIMEOUT_MS = 10_000;
 
 export type CheckoutOutcome =
@@ -78,6 +72,7 @@ export type Subscription = {
   coupon_id?: string | null;
   retention_outcome?: "accepted" | "declined" | null;
   retention_decided_at?: string | null;
+  event_watermark?: string | null;
 };
 
 type StripeSubscriptionObject = {
@@ -393,258 +388,175 @@ export function verifyStripeSignature(payload: string, header: string | null, se
 export type StripeEvent = {
   id: string;
   type: string;
+  /** Unix-Sekunden des Ereignisses; fehlt der Wert, gilt die Verarbeitungszeit. */
+  created?: number;
   data: { object: Record<string, unknown> };
 };
 
-export async function applyStripeEvent(event: StripeEvent) {
-  // Claim-then-complete: Das Ereignis wird mit processed_at = NULL angelegt und
-  // erst nach erfolgreicher Zustandsänderung als erledigt markiert. Bricht der
-  // Prozess dazwischen ab, verarbeitet der nächste Stripe-Retry es erneut,
-  // statt es fälschlich als Duplikat zu verwerfen.
-  const inserted = run(
-    `INSERT OR IGNORE INTO subscription_events
-       (id, user_id, provider, event_type, provider_event_id, payload, processed_at, created_at)
-     VALUES (?, ?, 'stripe', ?, ?, ?, NULL, ?)`,
-    randomUUID(),
-    null,
-    event.type,
-    event.id,
-    JSON.stringify(event.data.object).slice(0, 200_000),
-    nowIso(),
-  );
-  if (inserted.changes === 0) {
-    const existing = get<{ processed_at: string | null }>(
-      `SELECT processed_at FROM subscription_events WHERE provider_event_id = ?`,
-      event.id,
-    );
-    // Bereits vollständig angewendet: Retry darf nichts wiederholen.
-    if (!existing || existing.processed_at) return { handled: true, duplicate: true as const };
-    // Früherer Versuch abgebrochen: erneut anwenden (Zustand und Mails sind idempotent).
+/** Lease-Dauer eines Verarbeitungs-Claims; danach darf ein Retry übernehmen. */
+export const EVENT_CLAIM_LEASE_MS = 60_000;
+
+const SUPPORTED_STRIPE_EVENTS = new Set([
+  "checkout.session.completed",
+  "customer.subscription.created",
+  "customer.subscription.updated",
+  "customer.subscription.deleted",
+  "invoice.paid",
+  "invoice.payment_failed",
+]);
+
+export type ApplyStripeOptions = {
+  /** Nur für Tests: feste Uhrzeit in Millisekunden. */
+  now?: number;
+  /** Nur für Tests: Verarbeitungsbesitzer. */
+  owner?: string;
+  /** Nur für Tests: abweichende Lease-Dauer. */
+  leaseMs?: number;
+  /** Nur für Tests: Prozessabbruch ohne Claim-Freigabe simulieren. */
+  simulateCrash?: boolean;
+  hooks?: {
+    afterClaim?: () => void;
+    /** Wird innerhalb der Transaktion nach den Effekten, vor dem Abschlussmarker gerufen. */
+    beforeCommit?: () => void;
+  };
+};
+
+class ClaimLostError extends Error {
+  constructor() {
+    super("event claim lost");
+    this.name = "ClaimLostError";
   }
-
-  const object = event.data.object;
-  const metadata = (object.metadata as Record<string, string> | undefined) ?? {};
-  const userId =
-    metadata.userId ??
-    (typeof object.client_reference_id === "string" ? object.client_reference_id : undefined) ??
-    findUserByCustomerId(idOf(object.customer) ?? undefined);
-
-  if (!userId) {
-    // The event is stored for reconciliation but cannot be attributed yet.
-    return { handled: false, reason: "no_user" as const, duplicate: false as const };
-  }
-
-  ensureSubscription(userId);
-  let status: SubscriptionStatus | null = null;
-
-  switch (event.type) {
-    case "checkout.session.completed": {
-      const sessionId = typeof object.id === "string" ? object.id : null;
-      const subscriptionId = idOf(object.subscription);
-      const customerId = idOf(object.customer);
-      // Payment methods such as SEPA may complete later; the subscription event
-      // is authoritative. Fetch it when possible so the UI is not stuck.
-      const subscription = subscriptionId ? await fetchSubscription(subscriptionId) : null;
-      status = subscription ? mapStripeStatus(subscription.status) : "pending";
-      const periodEnd = isoFromSeconds(subscription?.current_period_end) ?? null;
-      // Betrag und Preis-ID mitschreiben: Ein Abo behaelt den Preis, mit dem es
-      // abgeschlossen wurde, auch wenn der Listenpreis spaeter steigt.
-      const checkoutPrice = subscription?.items?.data?.[0]?.price;
-      patchSubscription(userId, {
-        status,
-        customerId,
-        subscriptionId,
-        periodEnd: periodEnd ?? undefined,
-        cancelAtPeriodEnd: Boolean(subscription?.cancel_at_period_end),
-        priceCents: typeof checkoutPrice?.unit_amount === "number" ? checkoutPrice.unit_amount : undefined,
-        priceId: checkoutPrice?.id ?? undefined,
-        ...planPatch(checkoutPrice?.id),
-      });
-      if (status === "active" && sessionId) {
-        await sendPurchaseConfirmation({ userId, sessionId, subscriptionId, periodEnd });
-      }
-      break;
-    }
-    case "customer.subscription.created":
-    case "customer.subscription.updated": {
-      const subscription = object as StripeSubscriptionObject;
-      status = mapStripeStatus(subscription.status);
-      const price = subscription.items?.data?.[0]?.price;
-      patchSubscription(userId, {
-        status,
-        customerId: idOf(subscription.customer),
-        subscriptionId: subscription.id ?? null,
-        periodEnd: isoFromSeconds(subscription.current_period_end) ?? undefined,
-        cancelAtPeriodEnd: Boolean(subscription.cancel_at_period_end),
-        priceCents: typeof price?.unit_amount === "number" ? price.unit_amount : undefined,
-        priceId: price?.id ?? undefined,
-        ...planPatch(price?.id),
-      });
-      // "unpaid" ist bei Stripe das Ende der Wiederholungen: Premium ist weg,
-      // ohne dass je eine Kündigung erklärt wurde.
-      if (subscription.status === "unpaid") {
-        await mailSubscriptionEnded(
-          userId,
-          subscription.id ?? null,
-          isoFromSeconds(subscription.current_period_end) ?? null,
-        );
-      }
-      break;
-    }
-    case "customer.subscription.deleted": {
-      const subscription = object as StripeSubscriptionObject;
-      // Nur ein Abo, das zuletzt an einer offenen Zahlung hing, verdient die
-      // Abschlussmail; eine normale Kündigung hat ihre Bestätigung schon.
-      const previousSub = getSubscription(userId);
-      const previous = effectiveStatus(previousSub);
-      status = "canceled";
-      patchSubscription(userId, {
-        status,
-        customerId: idOf(subscription.customer),
-        subscriptionId: subscription.id ?? null,
-        cancelAtPeriodEnd: false,
-      });
-      if (previous === "past_due") {
-        await mailSubscriptionEnded(
-          userId,
-          subscription.id ?? null,
-          previousSub?.current_period_end ?? null,
-        );
-      }
-      break;
-    }
-    case "invoice.paid": {
-      const lines = object.lines as
-        | { data?: { period?: { end?: number } }[] }
-        | undefined;
-      // Nur eine Nachzahlung verdient eine Bestätigung; die monatliche
-      // Verlängerung läuft ohne Mail weiter.
-      const wasPastDue = effectiveStatus(getSubscription(userId)) === "past_due";
-      status = "active";
-      patchSubscription(userId, {
-        status,
-        customerId: idOf(object.customer),
-        periodEnd: isoFromSeconds(lines?.data?.[0]?.period?.end) ?? undefined,
-        cancelAtPeriodEnd: false,
-      });
-      if (wasPastDue) {
-        const user = userContact(userId);
-        if (user) {
-          await sendWebhookMail({
-            to: user.email,
-            ...paymentRecoveredMail({ name: user.display_name, locale: user.locale }),
-            kind: "subscription",
-          });
-        }
-      }
-      break;
-    }
-    case "invoice.payment_failed": {
-      status = "past_due";
-      patchSubscription(userId, {
-        status,
-        customerId: idOf(object.customer),
-      });
-      const attemptCount = typeof object.attempt_count === "number" ? object.attempt_count : 1;
-      const user = userContact(userId);
-      // Nur der erste Fehlversuch informiert den Kunden; die Wiederholungen
-      // innerhalb desselben Zahlungsplans wären dieselbe Nachricht.
-      if (user && attemptCount <= 1) {
-        await sendWebhookMail({
-          to: user.email,
-          ...paymentFailedMail({ name: user.display_name, locale: user.locale }),
-          kind: "subscription",
-        });
-      }
-      // Erst der zweite Fehlversuch verdient eine interne Meldung; jede
-      // weitere Wiederholung würde den Support nur erneut zum selben Fall
-      // anschreiben.
-      if (user && attemptCount === 2) {
-        const nextAttempt =
-          typeof object.next_payment_attempt === "number"
-            ? new Date(object.next_payment_attempt * 1000).toLocaleDateString("de-DE", {
-                timeZone: "Europe/Berlin",
-                dateStyle: "long",
-              })
-            : null;
-        await sendWebhookMail({
-          to: env.supportEmail,
-          ...paymentFailedSupportNotice({
-            name: user.display_name,
-            email: user.email,
-            customerId: idOf(object.customer),
-            attemptCount,
-            nextAttemptAt: nextAttempt,
-          }),
-          kind: "system",
-        });
-      }
-      break;
-    }
-    default:
-      return { handled: false, reason: "ignored" as const, duplicate: false as const };
-  }
-
-  run(
-    `UPDATE subscription_events SET user_id = ?, processed_at = ? WHERE provider_event_id = ?`,
-    userId,
-    nowIso(),
-    event.id,
-  );
-  return { handled: true, duplicate: false as const, status };
 }
 
-/** Markiert eine bereits verschickte Mail, damit spätere Ereignisse sie nicht wiederholen. */
-function claimMailMarker(userId: string, key: string) {
+/** Wasserzeichen auf volle Sekunden, passend zu Stripe-`created`. */
+export function eventWatermark(now = Date.now()) {
+  return new Date(Math.floor(now / 1000) * 1000).toISOString();
+}
+
+function eventTimeIso(event: StripeEvent, now: number) {
+  if (typeof event.created === "number" && Number.isFinite(event.created)) {
+    return new Date(Math.floor(event.created) * 1000).toISOString();
+  }
+  return eventWatermark(now);
+}
+
+/** Setzt das Wasserzeichen nur vorwärts; ältere Ereignisse ändern es nicht. */
+export function markSubscriptionWatermark(userId: string, atIso: string) {
+  run(
+    `UPDATE subscriptions
+     SET event_watermark = CASE
+       WHEN event_watermark IS NULL OR event_watermark < ? THEN ?
+       ELSE event_watermark
+     END
+     WHERE user_id = ?`,
+    atIso,
+    atIso,
+    userId,
+  );
+}
+
+/**
+ * Markiert eine Mail innerhalb der Transaktion. Format der Markierung bleibt
+ * wie bisher (`mail.sent` in `subscription_events`), damit bestehende
+ * Prüfungen und Altbestände kompatibel bleiben.
+ */
+function claimMailMarkerTx(userId: string, key: string, at = nowIso()) {
   const result = run(
     `INSERT OR IGNORE INTO subscription_events
-       (id, user_id, provider, event_type, provider_event_id, payload, processed_at, created_at)
-     VALUES (?, ?, 'stripe', 'mail.sent', ?, '{}', ?, ?)`,
+       (id, user_id, provider, event_type, provider_event_id, payload, processed_at,
+        processing_state, claim_owner, claim_expires_at, created_at)
+     VALUES (?, ?, 'stripe', 'mail.sent', ?, '{}', ?, 'done', NULL, NULL, ?)`,
     randomUUID(),
     userId,
     key,
-    nowIso(),
-    nowIso(),
+    at,
+    at,
   );
   return Number(result.changes ?? 0) > 0;
 }
 
+function queuePurchaseConfirmationTx(params: {
+  userId: string;
+  sessionId: string;
+  subscriptionId: string | null;
+  periodEnd: string | null;
+  correlationId?: string | null;
+}): string | null {
+  const user = userContact(params.userId);
+  if (!user) return null;
+  const key = `mail:purchase-confirmation:${params.subscriptionId ?? params.sessionId}`;
+  if (!claimMailMarkerTx(params.userId, key)) return null;
+  const subscription = getSubscription(params.userId);
+  const priceCents = subscription?.price_cents ?? cents(PREMIUM_PRICE_EUR);
+  const interval = billingIntervalOf(subscription?.plan, subscription?.billing_interval) ?? "month";
+  const template = purchaseConfirmationMail({
+    name: user.display_name,
+    locale: user.locale,
+    priceEur: priceCents / 100,
+    interval,
+    periodEnd: params.periodEnd,
+  });
+  const queued = enqueueMailSync(
+    { to: user.email, ...template, kind: "subscription" },
+    { dedupeKey: key, correlationId: params.correlationId ?? null },
+  );
+  return queued.id;
+}
+
+function queueSubscriptionEndedTx(
+  userId: string,
+  subscriptionId: string | null,
+  periodEnd: string | null,
+  correlationId?: string | null,
+): string | null {
+  const user = userContact(userId);
+  if (!user) return null;
+  const key = `mail:subscription-ended:${subscriptionId ?? userId}:${periodEnd ?? "unknown"}`;
+  if (!claimMailMarkerTx(userId, key)) return null;
+  const deviceLimit = freeDeviceLimit();
+  const devicesRevoked = revokeDevicesOverLimit(userId, nowIso(), deviceLimit, "subscription_ended");
+  const template = subscriptionEndedMail({
+    name: user.display_name,
+    locale: user.locale,
+    deviceLimit,
+    devicesRevoked,
+  });
+  const queued = enqueueMailSync(
+    { to: user.email, ...template, kind: "subscription" },
+    { dedupeKey: key, correlationId: correlationId ?? null },
+  );
+  return queued.id;
+}
+
 /**
- * Abschlussmail für ein Store-Abo. Wird von den Apple- und Amazon-Pfaden nach
- * dem Statuswechsel gerufen; die Markierung verhindert Doppelmails, wenn
- * Notification und Pull-Refresh denselben Ablauf feststellen. Der Zeitraum
- * gehört zum Schlüssel: Nach einem Wiederkauf endet derselbe Beleg später
- * erneut, und dann soll es wieder eine Mail geben.
+ * Store-Abo-Ende innerhalb einer laufenden Transaktion: Marker, Geräte-
+ * Abmeldung und Outbox-Auftrag werden atomar mit dem Statuswechsel
+ * geschrieben. Die Zustellung erfolgt danach außerhalb der Transaktion.
  */
-export async function notifyStoreSubscriptionEnded(input: {
+export function queueStoreSubscriptionEndedTx(input: {
   userId: string;
   store: "apple" | "amazon";
   subscriptionKey: string;
   periodEnd?: string | null;
   reason?: "ended" | "refunded";
-  /**
-   * Zeitraum, für den eine Erstattung auch die spätere Ablaufmail abdeckt.
-   * Apple kann nach einer Erstattung noch eine EXPIRED-Meldung für dieselbe
-   * Periode schicken; der Kunde soll dann nicht zwei Nachrichten bekommen.
-   */
   coversPeriodEnd?: string | null;
-}) {
+  correlationId?: string | null;
+}): { claimed: boolean; outboxId: string | null } {
   const user = userContact(input.userId);
-  if (!user) return false;
+  if (!user) return { claimed: false, outboxId: null };
   const reason = input.reason ?? "ended";
   const key = `mail:store-subscription-${reason}:${input.subscriptionKey}:${input.periodEnd ?? "unknown"}`;
-  if (!claimMailMarker(input.userId, key)) return false;
+  const at = nowIso();
+  if (!claimMailMarkerTx(input.userId, key, at)) return { claimed: false, outboxId: null };
   if (reason === "refunded" && input.coversPeriodEnd) {
-    claimMailMarker(
+    claimMailMarkerTx(
       input.userId,
       `mail:store-subscription-ended:${input.subscriptionKey}:${input.coversPeriodEnd}`,
+      at,
     );
   }
-  // Wie beim Trial-Ablauf: Nach dem Ende gilt das kostenlose Limit, die
-  // zuletzt genutzten Geräte bleiben. Der Marker oben fängt Doppelläufe ab,
-  // deshalb passiert die Abmeldung je Ablauf nur einmal.
   const deviceLimit = freeDeviceLimit();
-  const devicesRevoked = revokeDevicesOverLimit(input.userId, nowIso(), deviceLimit, "subscription_ended");
+  const devicesRevoked = revokeDevicesOverLimit(input.userId, at, deviceLimit, "subscription_ended");
   const template =
     reason === "refunded"
       ? storeSubscriptionRefundedMail({
@@ -661,68 +573,433 @@ export async function notifyStoreSubscriptionEnded(input: {
           deviceLimit,
           devicesRevoked,
         });
-  await sendWebhookMail({ to: user.email, ...template, kind: "subscription" });
-  return true;
+  const queued = enqueueMailSync(
+    { to: user.email, ...template, kind: "subscription" },
+    { dedupeKey: key, correlationId: input.correlationId ?? null },
+  );
+  return { claimed: true, outboxId: queued.id };
+}
+
+export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeOptions = {}) {
+  const now = options.now ?? Date.now();
+  const owner = options.owner ?? randomUUID();
+  const nowText = new Date(now).toISOString();
+  const leaseText = new Date(now + (options.leaseMs ?? EVENT_CLAIM_LEASE_MS)).toISOString();
+  const eventTime = eventTimeIso(event, now);
+
+  // 1. Ereignis anlegen (Default für Altcode-Inserts bleibt 'legacy') und
+  //    exklusiv beanspruchen. Ein paralleler Aufruf verliert den Claim und
+  //    antwortet als Duplikat, ohne Nebenwirkungen zu erzeugen.
+  const inserted = run(
+    `INSERT OR IGNORE INTO subscription_events
+       (id, user_id, provider, event_type, provider_event_id, payload, processed_at,
+        processing_state, claim_owner, claim_expires_at, created_at)
+     VALUES (?, NULL, 'stripe', ?, ?, ?, NULL, 'pending', NULL, NULL, ?)`,
+    randomUUID(),
+    event.type,
+    event.id,
+    JSON.stringify(event.data.object).slice(0, 200_000),
+    nowText,
+  );
+  let claimed = false;
+  if (Number(inserted.changes ?? 0) === 1) {
+    const result = run(
+      `UPDATE subscription_events
+       SET processing_state = 'processing', claim_owner = ?, claim_expires_at = ?
+       WHERE provider_event_id = ? AND processing_state = 'pending' AND processed_at IS NULL`,
+      owner,
+      leaseText,
+      event.id,
+    );
+    claimed = Number(result.changes ?? 0) === 1;
+  } else {
+    const existing = get<{
+      processing_state: string;
+      processed_at: string | null;
+      claim_expires_at: string | null;
+    }>(
+      `SELECT processing_state, processed_at, claim_expires_at
+       FROM subscription_events WHERE provider_event_id = ?`,
+      event.id,
+    );
+    if (!existing) return { handled: true, duplicate: true as const };
+    const state = existing.processing_state ?? "legacy";
+    if (state === "ambiguous") {
+      return { handled: false, reason: "ambiguous" as const, duplicate: true as const };
+    }
+    if (state === "legacy" || state === "done" || state === "ignored") {
+      return { handled: true, duplicate: true as const };
+    }
+    const leaseExpired =
+      !existing.claim_expires_at || Date.parse(existing.claim_expires_at) <= now;
+    if (state === "pending" || (state === "processing" && leaseExpired)) {
+      const result = run(
+        `UPDATE subscription_events
+         SET processing_state = 'processing', claim_owner = ?, claim_expires_at = ?
+         WHERE provider_event_id = ? AND processed_at IS NULL
+           AND (processing_state = 'pending' OR
+                (processing_state = 'processing' AND
+                 (claim_expires_at IS NULL OR claim_expires_at <= ?)))`,
+        owner,
+        leaseText,
+        event.id,
+        nowText,
+      );
+      claimed = Number(result.changes ?? 0) === 1;
+    }
+    if (!claimed) return { handled: true, duplicate: true as const };
+  }
+
+  const releaseClaim = () =>
+    run(
+      `UPDATE subscription_events
+       SET processing_state = 'pending', claim_owner = NULL, claim_expires_at = NULL
+       WHERE provider_event_id = ? AND processing_state = 'processing'
+         AND claim_owner = ? AND processed_at IS NULL`,
+      event.id,
+      owner,
+    );
+
+  try {
+    options.hooks?.afterClaim?.();
+
+    const object = event.data.object;
+    const metadata = (object.metadata as Record<string, string> | undefined) ?? {};
+    const userId =
+      metadata.userId ??
+      (typeof object.client_reference_id === "string" ? object.client_reference_id : undefined) ??
+      findUserByCustomerId(idOf(object.customer) ?? undefined);
+
+    if (!userId) {
+      // Für die Abstimmung gespeichert, aber nicht zuordenbar: Claim wieder
+      // freigeben, damit ein späterer Retry erneut prüfen kann.
+      releaseClaim();
+      return { handled: false, reason: "no_user" as const, duplicate: false as const };
+    }
+
+    if (!SUPPORTED_STRIPE_EVENTS.has(event.type)) {
+      const ignored = run(
+        `UPDATE subscription_events
+         SET user_id = ?, processed_at = ?, processing_state = 'ignored',
+             claim_owner = NULL, claim_expires_at = NULL
+         WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
+        userId,
+        nowText,
+        event.id,
+        owner,
+      );
+      if (Number(ignored.changes ?? 0) !== 1) throw new ClaimLostError();
+      return { handled: false, reason: "ignored" as const, duplicate: false as const };
+    }
+
+    // Externe Netzwerkabfrage ausschließlich vor der Transaktion.
+    let checkoutInfo: {
+      sessionId: string | null;
+      subscriptionId: string | null;
+      customerId: string | null;
+      status: SubscriptionStatus;
+      periodEnd: string | null;
+      cancelAtPeriodEnd: boolean;
+      priceCents: number | undefined;
+      priceId: string | undefined;
+      plan: ReturnType<typeof planPatch>;
+    } | null = null;
+    if (event.type === "checkout.session.completed") {
+      const sessionId = typeof object.id === "string" ? object.id : null;
+      const subscriptionId = idOf(object.subscription);
+      const customerId = idOf(object.customer);
+      const subscription = subscriptionId ? await fetchSubscription(subscriptionId) : null;
+      const checkoutPrice = subscription?.items?.data?.[0]?.price;
+      checkoutInfo = {
+        sessionId,
+        subscriptionId,
+        customerId,
+        status: subscription ? mapStripeStatus(subscription.status) : "pending",
+        periodEnd: isoFromSeconds(subscription?.current_period_end) ?? null,
+        cancelAtPeriodEnd: Boolean(subscription?.cancel_at_period_end),
+        priceCents:
+          typeof checkoutPrice?.unit_amount === "number" ? checkoutPrice.unit_amount : undefined,
+        priceId: checkoutPrice?.id,
+        plan: planPatch(checkoutPrice?.id),
+      };
+    }
+
+    const outcome = transaction(() => {
+      const claim = get<{
+        processing_state: string;
+        claim_owner: string | null;
+        claim_expires_at: string | null;
+        processed_at: string | null;
+      }>(
+        `SELECT processing_state, claim_owner, claim_expires_at, processed_at
+         FROM subscription_events WHERE provider_event_id = ?`,
+        event.id,
+      );
+      if (
+        !claim ||
+        claim.processing_state !== "processing" ||
+        claim.claim_owner !== owner ||
+        claim.processed_at
+      ) {
+        throw new ClaimLostError();
+      }
+      if (!claim.claim_expires_at || Date.parse(claim.claim_expires_at) <= now) {
+        throw new ClaimLostError();
+      }
+
+      const previousSub = ensureSubscription(userId);
+
+      // Verspätetes älteres Ereignis: nicht anwenden, aber als ignoriert
+      // abschließen, damit Retries nicht endlos erneut laufen.
+      if (previousSub.event_watermark && eventTime < previousSub.event_watermark) {
+        const marked = run(
+          `UPDATE subscription_events
+           SET user_id = ?, processed_at = ?, processing_state = 'ignored',
+               claim_owner = NULL, claim_expires_at = NULL
+           WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
+          userId,
+          nowText,
+          event.id,
+          owner,
+        );
+        if (Number(marked.changes ?? 0) !== 1) throw new ClaimLostError();
+        return {
+          stale: true as const,
+          status: null as SubscriptionStatus | null,
+          outboxIds: [] as string[],
+        };
+      }
+
+      const outboxIds: string[] = [];
+      const pushOutbox = (id: string | null) => {
+        if (id) outboxIds.push(id);
+      };
+      let status: SubscriptionStatus | null = null;
+
+      switch (event.type) {
+        case "checkout.session.completed": {
+          const info = checkoutInfo!;
+          status = info.status;
+          patchSubscription(userId, {
+            status,
+            customerId: info.customerId,
+            subscriptionId: info.subscriptionId,
+            periodEnd: info.periodEnd ?? undefined,
+            cancelAtPeriodEnd: info.cancelAtPeriodEnd,
+            priceCents: info.priceCents,
+            priceId: info.priceId,
+            ...info.plan,
+          });
+          if (status === "active" && info.sessionId) {
+            pushOutbox(
+              queuePurchaseConfirmationTx({
+                userId,
+                sessionId: info.sessionId,
+                subscriptionId: info.subscriptionId,
+                periodEnd: info.periodEnd,
+                correlationId: event.id,
+              }),
+            );
+          }
+          break;
+        }
+        case "customer.subscription.created":
+        case "customer.subscription.updated": {
+          const subscription = object as StripeSubscriptionObject;
+          status = mapStripeStatus(subscription.status);
+          const price = subscription.items?.data?.[0]?.price;
+          patchSubscription(userId, {
+            status,
+            customerId: idOf(subscription.customer),
+            subscriptionId: subscription.id ?? null,
+            periodEnd: isoFromSeconds(subscription.current_period_end) ?? undefined,
+            cancelAtPeriodEnd: Boolean(subscription.cancel_at_period_end),
+            priceCents: typeof price?.unit_amount === "number" ? price.unit_amount : undefined,
+            priceId: price?.id ?? undefined,
+            ...planPatch(price?.id),
+          });
+          if (subscription.status === "unpaid") {
+            pushOutbox(
+              queueSubscriptionEndedTx(
+                userId,
+                subscription.id ?? null,
+                isoFromSeconds(subscription.current_period_end) ?? null,
+                event.id,
+              ),
+            );
+          }
+          break;
+        }
+        case "customer.subscription.deleted": {
+          const subscription = object as StripeSubscriptionObject;
+          const previous = effectiveStatus(previousSub);
+          status = "canceled";
+          patchSubscription(userId, {
+            status,
+            customerId: idOf(subscription.customer),
+            subscriptionId: subscription.id ?? null,
+            cancelAtPeriodEnd: false,
+          });
+          if (previous === "past_due") {
+            pushOutbox(
+              queueSubscriptionEndedTx(
+                userId,
+                subscription.id ?? null,
+                previousSub.current_period_end ?? null,
+                event.id,
+              ),
+            );
+          }
+          break;
+        }
+        case "invoice.paid": {
+          const lines = object.lines as
+            | { data?: { period?: { end?: number } }[] }
+            | undefined;
+          const wasPastDue = effectiveStatus(previousSub) === "past_due";
+          status = "active";
+          patchSubscription(userId, {
+            status,
+            customerId: idOf(object.customer),
+            periodEnd: isoFromSeconds(lines?.data?.[0]?.period?.end) ?? undefined,
+            cancelAtPeriodEnd: false,
+          });
+          if (wasPastDue) {
+            const user = userContact(userId);
+            if (user) {
+              const key = `mail:payment-recovered:${userId}:${event.id}`;
+              if (claimMailMarkerTx(userId, key)) {
+                const queued = enqueueMailSync(
+                  {
+                    to: user.email,
+                    ...paymentRecoveredMail({ name: user.display_name, locale: user.locale }),
+                    kind: "subscription",
+                  },
+                  { dedupeKey: key, correlationId: event.id },
+                );
+                outboxIds.push(queued.id);
+              }
+            }
+          }
+          break;
+        }
+        case "invoice.payment_failed": {
+          status = "past_due";
+          patchSubscription(userId, {
+            status,
+            customerId: idOf(object.customer),
+          });
+          const attemptCount =
+            typeof object.attempt_count === "number" ? object.attempt_count : 1;
+          const user = userContact(userId);
+          if (user && attemptCount <= 1) {
+            const key = `mail:payment-failed:${userId}:${event.id}`;
+            if (claimMailMarkerTx(userId, key)) {
+              const queued = enqueueMailSync(
+                {
+                  to: user.email,
+                  ...paymentFailedMail({ name: user.display_name, locale: user.locale }),
+                  kind: "subscription",
+                },
+                { dedupeKey: key, correlationId: event.id },
+              );
+              outboxIds.push(queued.id);
+            }
+          }
+          if (user && attemptCount === 2) {
+            const nextAttempt =
+              typeof object.next_payment_attempt === "number"
+                ? new Date(object.next_payment_attempt * 1000).toLocaleDateString("de-DE", {
+                    timeZone: "Europe/Berlin",
+                    dateStyle: "long",
+                  })
+                : null;
+            const key = `mail:payment-failed-support:${userId}:${event.id}`;
+            if (claimMailMarkerTx(userId, key)) {
+              const queued = enqueueMailSync(
+                {
+                  to: env.supportEmail,
+                  ...paymentFailedSupportNotice({
+                    name: user.display_name,
+                    email: user.email,
+                    customerId: idOf(object.customer),
+                    attemptCount,
+                    nextAttemptAt: nextAttempt,
+                  }),
+                  kind: "system",
+                },
+                { dedupeKey: key, correlationId: event.id },
+              );
+              outboxIds.push(queued.id);
+            }
+          }
+          break;
+        }
+      }
+
+      // Fehler nach fachlicher Änderung/Outbox-Schreiben: alles in dieser
+      // Transaktion wird zurückgerollt, auch der Marker.
+      options.hooks?.beforeCommit?.();
+
+      markSubscriptionWatermark(userId, eventTime);
+      const finished = run(
+        `UPDATE subscription_events
+         SET user_id = ?, processed_at = ?, processing_state = 'done',
+             claim_owner = NULL, claim_expires_at = NULL
+         WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
+        userId,
+        nowText,
+        event.id,
+        owner,
+      );
+      if (Number(finished.changes ?? 0) !== 1) throw new ClaimLostError();
+      return { stale: false as const, status, outboxIds };
+    });
+
+    // Zustellung ausschließlich nach dem Commit und außerhalb der Transaktion.
+    for (const id of outcome.outboxIds) {
+      await deliverOutboxMail(id, 1);
+    }
+
+    if (outcome.stale) {
+      return { handled: true, duplicate: false as const, status: null, ignoredStale: true as const };
+    }
+    return { handled: true, duplicate: false as const, status: outcome.status };
+  } catch (error) {
+    // Bei einem regerierten Fehler den Claim wieder freigeben; ein simulierter
+    // Prozessabbruch lässt die Lease absichtlich stehen.
+    if (!options.simulateCrash) {
+      try {
+        releaseClaim();
+      } catch {
+        // Datenbank nicht erreichbar: Lease läuft ohnehin ab.
+      }
+    }
+    if (error instanceof ClaimLostError) {
+      return { handled: true, duplicate: true as const };
+    }
+    throw error;
+  }
 }
 
 /**
- * Erzeugt die Kaufbestätigung genau einmal pro Checkout. Der Marker liegt in
- * subscription_events und schützt sowohl gegen Stripe-Retries als auch gegen
- * das Zusammentreffen von Webhook und serverseitiger Success-Bestätigung.
+ * Store-Abschlussmail als eigenständige Funktion (bestehende Aufrufer/Tests).
+ * Die eigentlichen Store-Pfade rufen `queueStoreSubscriptionEndedTx` innerhalb
+ * ihrer Statustransaktion und stellen den Outbox-Auftrag danach zu.
  */
-async function sendPurchaseConfirmation(params: {
+export async function notifyStoreSubscriptionEnded(input: {
   userId: string;
-  sessionId: string;
-  subscriptionId: string | null;
-  periodEnd: string | null;
+  store: "apple" | "amazon";
+  subscriptionKey: string;
+  periodEnd?: string | null;
+  reason?: "ended" | "refunded";
+  coversPeriodEnd?: string | null;
+  correlationId?: string | null;
 }) {
-  const user = userContact(params.userId);
-  if (!user) return;
-  const key = `mail:purchase-confirmation:${params.subscriptionId ?? params.sessionId}`;
-  if (!claimMailMarker(params.userId, key)) return;
-  // Betrag und Intervall stammen aus dem Abo, das der Webhook gerade
-  // geschrieben hat – ein Jahresabo darf nicht als Monatspreis in der
-  // Bestätigung stehen.
-  const subscription = getSubscription(params.userId);
-  const priceCents = subscription?.price_cents ?? cents(PREMIUM_PRICE_EUR);
-  const interval =
-    billingIntervalOf(subscription?.plan, subscription?.billing_interval) ?? "month";
-  await sendWebhookMail({
-    to: user.email,
-    ...purchaseConfirmationMail({
-      name: user.display_name,
-      locale: user.locale,
-      priceEur: priceCents / 100,
-      interval,
-      periodEnd: params.periodEnd,
-    }),
-    kind: "subscription",
-  });
-}
-
-async function mailSubscriptionEnded(
-  userId: string,
-  subscriptionId: string | null,
-  periodEnd: string | null,
-) {
-  const user = userContact(userId);
-  if (!user) return;
-  // Der Zeitraum gehört zum Schlüssel: Wird dasselbe Abo nach einer Zahlung
-  // wieder aktiv und läuft später erneut aus, soll es wieder eine Mail geben.
-  const key = `mail:subscription-ended:${subscriptionId ?? userId}:${periodEnd ?? "unknown"}`;
-  if (!claimMailMarker(userId, key)) return;
-  const deviceLimit = freeDeviceLimit();
-  const devicesRevoked = revokeDevicesOverLimit(userId, nowIso(), deviceLimit, "subscription_ended");
-  await sendWebhookMail({
-    to: user.email,
-    ...subscriptionEndedMail({
-      name: user.display_name,
-      locale: user.locale,
-      deviceLimit,
-      devicesRevoked,
-    }),
-    kind: "subscription",
-  });
+  const queued = transaction(() => queueStoreSubscriptionEndedTx(input));
+  if (!queued.claimed) return false;
+  await deliverOutboxMail(queued.outboxId, 1);
+  return true;
 }
 
 function userContact(userId: string) {
@@ -793,6 +1070,7 @@ export async function reconcileCheckoutSession(
 
   const session = (await response.json()) as {
     id?: string;
+    created?: number;
     status?: string;
     payment_status?: string;
     customer?: unknown;
@@ -823,16 +1101,34 @@ export async function reconcileCheckoutSession(
 
   const status = subscription ? mapStripeStatus(subscription.status) : "pending";
   const periodEnd = isoFromSeconds(subscription?.current_period_end) ?? null;
-  patchSubscription(userId, {
-    status,
-    customerId: idOf(session.customer),
-    subscriptionId,
-    periodEnd: periodEnd ?? undefined,
-    cancelAtPeriodEnd: Boolean(subscription?.cancel_at_period_end),
+  const outboxIds: string[] = [];
+  transaction(() => {
+    patchSubscription(userId, {
+      status,
+      customerId: idOf(session.customer),
+      subscriptionId,
+      periodEnd: periodEnd ?? undefined,
+      cancelAtPeriodEnd: Boolean(subscription?.cancel_at_period_end),
+    });
+    if (status === "active" && session.id) {
+      const id = queuePurchaseConfirmationTx({
+        userId,
+        sessionId: session.id,
+        subscriptionId,
+        periodEnd,
+        correlationId: `reconcile:${session.id}`,
+      });
+      if (id) outboxIds.push(id);
+      // Erst ein aktiver Abschluss setzt das Wasserzeichen; ein noch
+      // ausstehender Checkout darf spätere Stripe-Ereignisse nicht blockieren.
+      const watermark =
+        typeof session.created === "number" && Number.isFinite(session.created)
+          ? new Date(Math.floor(session.created) * 1000).toISOString()
+          : eventWatermark();
+      markSubscriptionWatermark(userId, watermark);
+    }
   });
-  if (status === "active" && session.id) {
-    await sendPurchaseConfirmation({ userId, sessionId: session.id, subscriptionId, periodEnd });
-  }
+  for (const id of outboxIds) await deliverOutboxMail(id, 1);
 
   return { ok: true, status };
 }
@@ -888,10 +1184,14 @@ export async function cancelSubscription(userId: string) {
       };
     }
 
-    patchSubscription(userId, {
-      status: payload?.status ? mapStripeStatus(payload.status) : undefined,
-      cancelAtPeriodEnd: payload?.cancel_at_period_end ?? true,
-      periodEnd: isoFromSeconds(payload?.current_period_end) ?? undefined,
+    transaction(() => {
+      patchSubscription(userId, {
+        status: payload?.status ? mapStripeStatus(payload.status) : undefined,
+        cancelAtPeriodEnd: payload?.cancel_at_period_end ?? true,
+        periodEnd: isoFromSeconds(payload?.current_period_end) ?? undefined,
+      });
+      // Eine ausdrückliche Kündigung ist neuer als ältere Webhook-Ereignisse.
+      markSubscriptionWatermark(userId, eventWatermark());
     });
     return {
       ok: true as const,

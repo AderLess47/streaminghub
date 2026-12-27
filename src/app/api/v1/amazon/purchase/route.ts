@@ -15,6 +15,7 @@ import {
 import { logAudit } from "@/lib/audit";
 import { authenticateDevice } from "@/lib/device-auth";
 import { env, isAmazonIapConfigured } from "@/lib/env";
+import { deliverOutboxMail } from "@/lib/mail";
 import { effectiveStatus, getSubscription } from "@/lib/payments";
 import { rateLimit, rateLimitKey } from "@/lib/rate-limit";
 import { amazonPurchaseSchema } from "@/lib/validation";
@@ -64,7 +65,8 @@ export async function POST(request: Request) {
 
   if (!result.ok) {
     if (result.code === "canceled") {
-      applyCanceledReceipt({ userId: auth.userId, receiptId });
+      const outboxId = applyCanceledReceipt({ userId: auth.userId, receiptId });
+      await deliverOutboxMail(outboxId, 1);
       return json({ ok: true, subscription: subscriptionView(auth.userId) });
     }
     if (result.code === "misconfigured") {
@@ -104,13 +106,14 @@ export async function POST(request: Request) {
   }
 
   const state = receiptState(result.receipt);
-  applyVerifiedReceipt({
+  const outboxId = applyVerifiedReceipt({
     userId: auth.userId,
     appUserId,
     receipt: result.receipt,
     state,
     rawResponse: null,
   });
+  await deliverOutboxMail(outboxId, 1);
 
   logAudit({
     action: "subscription.amazon_receipt",

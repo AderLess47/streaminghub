@@ -117,18 +117,92 @@ function migrate(db: DatabaseSync) {
     addColumn(db, "subscriptions", name, definition);
   }
 
-  // Zahlungsereignisse werden erst als angewendet markiert, wenn die
-  // Zustandsänderung durchgelaufen ist. NULL bedeutet: Retry ist erlaubt.
-  // Bestehende Datenbanken erhalten die Spalte hier; alte Zeilen gelten mit
-  // dem Migrationszeitpunkt als erledigt, damit sie nicht erneut Mails auslösen.
-  const eventColumns = db.prepare("PRAGMA table_info(subscription_events)").all() as { name: string }[];
-  if (!eventColumns.some((column) => column.name === "processed_at")) {
-    db.exec("ALTER TABLE subscription_events ADD COLUMN processed_at TEXT");
-    db.exec(`UPDATE subscription_events SET processed_at = created_at WHERE processed_at IS NULL`);
-  }
+  migratePaymentEvents(db);
+
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_subscription_events_pending ON subscription_events(processed_at)",
   );
+}
+
+/**
+ * Versionierte, wiederanlauffähige Migration für Zahlungsereignisse und
+ * Outbox-Deduplizierung (WP-01 F06/F07).
+ *
+ * - Referenz-main (keine Spalte processed_at): alle vorhandenen Zeilen sind
+ *   bekannter Altbestand und werden als `legacy` mit `processed_at=created_at`
+ *   eingeordnet. Der Altcode hat sie bereits verarbeitet.
+ * - Bereits teilweise migrierte Datenbank (processed_at vorhanden, Marker fehlt):
+ *   `processed_at NOT NULL` wird `done`, `NULL` wird `ambiguous`. Mehrdeutige
+ *   Zeilen werden weder automatisch verarbeitet noch gelöscht.
+ * - Frische Datenbank: keine Zeilen, nur Marker setzen.
+ *
+ * Die DDL- und Datenänderungen laufen in einer Transaktion; der Marker wird
+ * zuletzt geschrieben. Ein Abbruch an jeder Grenze hinterlässt keine
+ * halbfertige Klassifikation.
+ */
+function migratePaymentEvents(db: DatabaseSync) {
+  const markerId = "wp01_payment_events_v1";
+  const hasMarker = Boolean(
+    db.prepare("SELECT 1 AS present FROM schema_migrations WHERE id = ?").get(markerId),
+  );
+  if (hasMarker) return;
+
+  const eventColumns = tableColumns(db, "subscription_events");
+  const hadProcessedAt = eventColumns.has("processed_at");
+  const hadProcessingState = eventColumns.has("processing_state");
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!hadProcessedAt) {
+      db.exec("ALTER TABLE subscription_events ADD COLUMN processed_at TEXT");
+    }
+    if (!hadProcessingState) {
+      db.exec(
+        "ALTER TABLE subscription_events ADD COLUMN processing_state TEXT NOT NULL DEFAULT 'legacy'",
+      );
+    }
+    addColumn(db, "subscription_events", "claim_owner", "TEXT");
+    addColumn(db, "subscription_events", "claim_expires_at", "TEXT");
+    addColumn(db, "subscriptions", "event_watermark", "TEXT");
+    addColumn(db, "outbox_emails", "dedupe_key", "TEXT");
+    addColumn(db, "outbox_emails", "correlation_id", "TEXT");
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_subscription_events_state ON subscription_events(processing_state, claim_expires_at, processed_at)",
+    );
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_dedupe ON outbox_emails(dedupe_key) WHERE dedupe_key IS NOT NULL",
+    );
+
+    if (!hadProcessedAt) {
+      // Bekannter Altbestand aus dem Referenz-main: nur diese Zeilen werden
+      // klassifiziert; kein pauschales UPDATE über alle NULL-Zeilen.
+      db.exec(
+        "UPDATE subscription_events SET processing_state = 'legacy', processed_at = COALESCE(processed_at, created_at) WHERE processing_state = 'legacy' AND processed_at IS NULL",
+      );
+    } else {
+      // Teil-/vormigrierter Bestand: pro Zeile anhand des gespeicherten
+      // Zustands klassifizieren, ohne Daten zu verändern oder zu löschen.
+      db.prepare(
+        "UPDATE subscription_events SET processing_state = 'done' WHERE processing_state = 'legacy' AND processed_at IS NOT NULL",
+      ).run();
+      db.prepare(
+        "UPDATE subscription_events SET processing_state = 'ambiguous' WHERE processing_state = 'legacy' AND processed_at IS NULL",
+      ).run();
+    }
+
+    db.prepare("INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)").run(
+      markerId,
+      new Date().toISOString(),
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaktion war bereits zurückgerollt.
+    }
+    throw error;
+  }
 }
 
 function prepare(sql: string): Statement {

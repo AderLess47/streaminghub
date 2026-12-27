@@ -17,6 +17,7 @@ import { setMaintenanceMode } from "@/lib/maintenance";
 import { DEFAULT_TRIAL_DAYS } from "@/lib/trial";
 import { generateRecoveryCodes, generateTotpSecret, verifyTotp } from "@/lib/totp";
 import { resendMail, sendMail, ticketReplyMail } from "@/lib/mail";
+import { eventWatermark } from "@/lib/payments";
 import { cleanupOverLimitDevices } from "@/lib/device-cleanup";
 import { requireAdmin, requireStaff, getSessionActor, isMfaPending } from "@/lib/session";
 import { m3uPlaylistSchema } from "@/lib/validation";
@@ -376,9 +377,10 @@ export async function setSubscriptionStatusAction(formData: FormData) {
   }
 
   run(
-    `UPDATE subscriptions SET status = ?, current_period_end = ?, updated_at = ? WHERE user_id = ?`,
+    `UPDATE subscriptions SET status = ?, current_period_end = ?, event_watermark = ?, updated_at = ? WHERE user_id = ?`,
     status,
     periodEnd,
+    eventWatermark(),
     nowIso(),
     userId,
   );

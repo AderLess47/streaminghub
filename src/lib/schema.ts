@@ -142,6 +142,9 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   coupon_id TEXT,                    -- Rabatt aus Checkout oder Kündigungs-Rettung
   retention_outcome TEXT,            -- accepted | declined (Kündigungs-Rettung)
   retention_decided_at TEXT,
+  -- Jüngster angewendeter Zahlungs-/Abo-Ereigniszeitpunkt (ISO, Sekunden);
+  -- ältere Ereignisse dürfen den Zustand nicht mehr zurücksetzen.
+  event_watermark TEXT,
   updated_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -155,6 +158,11 @@ CREATE TABLE IF NOT EXISTS subscription_events (
   payload TEXT NOT NULL,
   -- NULL = noch nicht angewendet (Retry/Abstimmung offen).
   processed_at TEXT,
+  -- pending | processing | done | legacy | ignored | ambiguous
+  -- 'legacy' ist der Default für Altcode-Inserts und gilt als abgeschlossen.
+  processing_state TEXT NOT NULL DEFAULT 'legacy',
+  claim_owner TEXT,
+  claim_expires_at TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -247,7 +255,10 @@ CREATE TABLE IF NOT EXISTS outbox_emails (
   last_attempt_at TEXT,
   error TEXT,
   created_at TEXT NOT NULL,
-  sent_at TEXT
+  sent_at TEXT,
+  -- Idempotenter Auftragsschlüssel (z. B. Mailmarker) und Bezug zum Ereignis.
+  dedupe_key TEXT,
+  correlation_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS email_suppressions (
@@ -329,6 +340,11 @@ CREATE INDEX IF NOT EXISTS idx_subscriptions_status ON subscriptions(status);
 CREATE INDEX IF NOT EXISTS idx_devices_status ON devices(status);
 CREATE INDEX IF NOT EXISTS idx_contact_status ON contact_messages(status);
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox_emails(status, created_at);
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
 
 -- Cross-device resume for premium accounts: one position per title and user.
 CREATE TABLE IF NOT EXISTS watch_progress (
