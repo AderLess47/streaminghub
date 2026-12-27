@@ -28,6 +28,8 @@ export function getDb(): DatabaseSync {
   // Set the lock wait before the initial schema/migration writes. Next.js build
   // workers can otherwise race while creating the database during prerendering.
   db.exec("PRAGMA busy_timeout = 10000;");
+  // Idempotente Basis-DDL. Alle Spalten-/Marker-Entscheidungen laufen danach
+  // innerhalb einer einzigen BEGIN-IMMEDIATE-Transaktion (siehe migrate()).
   db.exec(SCHEMA_SQL);
   migrate(db);
 
@@ -58,11 +60,31 @@ function addColumn(db: DatabaseSync, table: string, name: string, definition: st
  * `CREATE TABLE IF NOT EXISTS` does not alter existing tables.
  */
 function migrate(db: DatabaseSync) {
+  // WP-01 R2: Marker und Spalten werden erst NACH der Schreibsperre gelesen.
+  // Ein wartender Prozess sieht damit nie einen veralteten Schema-Stand aus
+  // der Zeit vor BEGIN IMMEDIATE. Die komplette Migration ist eine Transaktion.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    migrateLocked(db);
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaktion war bereits zurückgerollt.
+    }
+    throw error;
+  }
+}
+
+function migrateLocked(db: DatabaseSync) {
   const outboxAdditions: [string, string][] = [
     ["provider_id", "TEXT"],
     ["provider_status", "TEXT"],
     ["attempts", "INTEGER NOT NULL DEFAULT 0"],
     ["last_attempt_at", "TEXT"],
+    ["delivery_owner", "TEXT"],
+    ["delivery_expires_at", "TEXT"],
   ];
   for (const [name, definition] of outboxAdditions) {
     addColumn(db, "outbox_emails", name, definition);
@@ -97,6 +119,7 @@ function migrate(db: DatabaseSync) {
   // `plan`/`status` bleiben die Wahrheit für Tarif und Laufzeit, damit
   // Webhooks, Store-Pfade und Bestandsabos unverändert weiterlaufen.
   const subscriptionAdditions: [string, string][] = [
+    ["state_version", "INTEGER NOT NULL DEFAULT 0"],
     ["billing_interval", "TEXT"],
     ["provider_price_id", "TEXT"],
     ["price_cents", "INTEGER"],
@@ -117,7 +140,7 @@ function migrate(db: DatabaseSync) {
     addColumn(db, "subscriptions", name, definition);
   }
 
-  migratePaymentEvents(db);
+  migratePaymentEventsLocked(db);
 
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_subscription_events_pending ON subscription_events(processed_at)",
@@ -126,62 +149,91 @@ function migrate(db: DatabaseSync) {
 
 /**
  * Versionierte, wiederanlauffähige Migration für Zahlungsereignisse und
- * Outbox-Deduplizierung (WP-01 F06/F07).
+ * Outbox-Deduplizierung (WP-01 F06/F07, R2 R1-02).
  *
- * - Referenz-main (keine Spalte processed_at): alle vorhandenen Zeilen sind
- *   bekannter Altbestand und werden als `legacy` mit `processed_at=created_at`
- *   eingeordnet. Der Altcode hat sie bereits verarbeitet.
- * - Bereits teilweise migrierte Datenbank (processed_at vorhanden, Marker fehlt):
- *   `processed_at NOT NULL` wird `done`, `NULL` wird `ambiguous`. Mehrdeutige
- *   Zeilen werden weder automatisch verarbeitet noch gelöscht.
+ * Der Altcode (Referenz-main, Commit 0dda972) schrieb die Ereigniszeile zuerst
+ * mit `user_id = NULL`, änderte danach das Abonnement und setzte `user_id` als
+ * letzte Handlung. Eine vorhandene Ereignis-ID oder ein von R1 automatisch
+ * gesetztes `processed_at` ist daher kein Abschlussnachweis:
+ *
+ * - Altbestand ohne `processed_at` (Referenz-main) bzw. eine bereits komplett
+ *   ausgeführte R1-Migration: Zeilen mit `user_id IS NOT NULL` sind durch den
+ *   Altcode abgeschlossen und bleiben `legacy` (bzw. erhalten ihr echtes
+ *   `processed_at`). Zeilen mit `user_id IS NULL` sind mehrdeutig (Abbruch nach
+ *   Insert, Abbruch nach Fachänderung, fehlende Benutzerzuordnung oder
+ *   ignorierter Typ). Sie werden `ambiguous`, behalten ihre Daten und verlieren
+ *   nur das automatisch gesetzte `processed_at` (gesichert in
+ *   `legacy_processed_at`).
+ * - Teilweise migrierte Datenbank ohne R1-Marker: `processed_at NOT NULL` wird
+ *   wie bisher `done`, `NULL` wird `ambiguous`; anschließend greift dieselbe
+ *   Reklassifikation für `legacy`-Zeilen ohne Zuordnung.
  * - Frische Datenbank: keine Zeilen, nur Marker setzen.
  *
- * Die DDL- und Datenänderungen laufen in einer Transaktion; der Marker wird
- * zuletzt geschrieben. Ein Abbruch an jeder Grenze hinterlässt keine
- * halbfertige Klassifikation.
+ * Jeder Start führt zusätzlich `reconcileLegacyPaymentEventsLocked` aus, damit
+ * auch Ereignisse, die während eines Code-Rollbacks vom Altcode geschrieben
+ * wurden, beim nächsten R2-Start sichtbar mehrdeutig bleiben und nicht als
+ * erledigt unterdrückt werden. Es werden nie Zeilen gelöscht oder pauschal
+ * auf NULL gesetzt; eng begrenzte UPDATEs treffen nur nachweislich
+ * mehrdeutige `legacy`-Zeilen.
  */
-function migratePaymentEvents(db: DatabaseSync) {
-  const markerId = "wp01_payment_events_v1";
-  const hasMarker = Boolean(
-    db.prepare("SELECT 1 AS present FROM schema_migrations WHERE id = ?").get(markerId),
-  );
-  if (hasMarker) return;
+const PAYMENT_EVENTS_MARKER_V1 = "wp01_payment_events_v1";
+const PAYMENT_EVENTS_MARKER_V2 = "wp01_payment_events_v2";
 
+function migratePaymentEventsLocked(db: DatabaseSync) {
+  const markerV2 = Boolean(
+    db.prepare("SELECT 1 AS present FROM schema_migrations WHERE id = ?").get(PAYMENT_EVENTS_MARKER_V2),
+  );
+  const markerV1 = Boolean(
+    db.prepare("SELECT 1 AS present FROM schema_migrations WHERE id = ?").get(PAYMENT_EVENTS_MARKER_V1),
+  );
+
+  // Spalten müssen vor jeder Klassifikation existieren; die Entscheidung,
+  // welche Spalten ursprünglich fehlten, wird INNERHALB der Schreibsperre
+  // getroffen (siehe migrate()).
   const eventColumns = tableColumns(db, "subscription_events");
   const hadProcessedAt = eventColumns.has("processed_at");
   const hadProcessingState = eventColumns.has("processing_state");
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    if (!hadProcessedAt) {
-      db.exec("ALTER TABLE subscription_events ADD COLUMN processed_at TEXT");
-    }
-    if (!hadProcessingState) {
-      db.exec(
-        "ALTER TABLE subscription_events ADD COLUMN processing_state TEXT NOT NULL DEFAULT 'legacy'",
-      );
-    }
-    addColumn(db, "subscription_events", "claim_owner", "TEXT");
-    addColumn(db, "subscription_events", "claim_expires_at", "TEXT");
-    addColumn(db, "subscriptions", "event_watermark", "TEXT");
-    addColumn(db, "outbox_emails", "dedupe_key", "TEXT");
-    addColumn(db, "outbox_emails", "correlation_id", "TEXT");
+  if (!eventColumns.has("processed_at")) {
+    db.exec("ALTER TABLE subscription_events ADD COLUMN processed_at TEXT");
+  }
+  if (!eventColumns.has("processing_state")) {
     db.exec(
-      "CREATE INDEX IF NOT EXISTS idx_subscription_events_state ON subscription_events(processing_state, claim_expires_at, processed_at)",
+      "ALTER TABLE subscription_events ADD COLUMN processing_state TEXT NOT NULL DEFAULT 'legacy'",
     );
-    db.exec(
-      "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_dedupe ON outbox_emails(dedupe_key) WHERE dedupe_key IS NOT NULL",
-    );
+  }
+  addColumn(db, "subscription_events", "claim_owner", "TEXT");
+  addColumn(db, "subscription_events", "claim_expires_at", "TEXT");
+  addColumn(db, "subscription_events", "event_created", "TEXT");
+  addColumn(db, "subscription_events", "processing_attempts", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "subscription_events", "last_error", "TEXT");
+  addColumn(db, "subscription_events", "reconciliation_note", "TEXT");
+  addColumn(db, "subscription_events", "legacy_processed_at", "TEXT");
+  addColumn(db, "subscriptions", "state_version", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "subscriptions", "event_watermark", "TEXT");
+  addColumn(db, "outbox_emails", "dedupe_key", "TEXT");
+  addColumn(db, "outbox_emails", "correlation_id", "TEXT");
+  addColumn(db, "outbox_emails", "delivery_owner", "TEXT");
+  addColumn(db, "outbox_emails", "delivery_expires_at", "TEXT");
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_subscription_events_state ON subscription_events(processing_state, claim_expires_at, processed_at)",
+  );
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_dedupe ON outbox_emails(dedupe_key) WHERE dedupe_key IS NOT NULL",
+  );
 
+  if (!markerV2) {
     if (!hadProcessedAt) {
-      // Bekannter Altbestand aus dem Referenz-main: nur diese Zeilen werden
-      // klassifiziert; kein pauschales UPDATE über alle NULL-Zeilen.
-      db.exec(
-        "UPDATE subscription_events SET processing_state = 'legacy', processed_at = COALESCE(processed_at, created_at) WHERE processing_state = 'legacy' AND processed_at IS NULL",
-      );
-    } else {
-      // Teil-/vormigrierter Bestand: pro Zeile anhand des gespeicherten
-      // Zustands klassifizieren, ohne Daten zu verändern oder zu löschen.
+      // Referenz-main (vor R1) oder Erststart auf einer alten Datenbank.
+      // Abschlussnachweis ist ausschließlich die vom Altcode zuletzt gesetzte
+      // Benutzerzuordnung; kein pauschales UPDATE über alle NULL-Zeilen.
+      db.prepare(
+        `UPDATE subscription_events
+         SET processed_at = COALESCE(processed_at, created_at)
+         WHERE processing_state = 'legacy' AND processed_at IS NULL AND user_id IS NOT NULL`,
+      ).run();
+    } else if (!hadProcessingState && !markerV1) {
+      // Teilweise migrierte Datenbank ohne R1: gespeicherter Zustand entscheidet.
       db.prepare(
         "UPDATE subscription_events SET processing_state = 'done' WHERE processing_state = 'legacy' AND processed_at IS NOT NULL",
       ).run();
@@ -189,20 +241,43 @@ function migratePaymentEvents(db: DatabaseSync) {
         "UPDATE subscription_events SET processing_state = 'ambiguous' WHERE processing_state = 'legacy' AND processed_at IS NULL",
       ).run();
     }
-
+    // R1 bereits ausgeführt: bestehende done/ambiguous/ignored/pending/
+    // processing-Zustände bleiben unangetastet. Unten werden nur legacy-Zeilen
+    // ohne Abschlussnachweis reklassifiziert.
     db.prepare("INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)").run(
-      markerId,
+      PAYMENT_EVENTS_MARKER_V2,
       new Date().toISOString(),
     );
-    db.exec("COMMIT");
-  } catch (error) {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Transaktion war bereits zurückgerollt.
-    }
-    throw error;
   }
+  // Kompatibilitätsmarker der Vorgängerversion: R2 setzt beide Marker, damit
+  // ein späterer R1-Code den Stand nicht für eine unberührte/teilweise
+  // migrierte Datenbank hält. Bereits vorhandene Marker bleiben unverändert.
+  if (!markerV1) {
+    db.prepare("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES (?, ?)").run(
+      PAYMENT_EVENTS_MARKER_V1,
+      new Date().toISOString(),
+    );
+  }
+
+  reconcileLegacyPaymentEventsLocked(db);
+}
+
+/**
+ * Macht mehrdeutige Altcode-Zeilen sichtbar. Läuft bei jedem Start innerhalb
+ * der Migrations-Transaktion und ist idempotent. Nur `legacy`-Zeilen ohne
+ * Benutzerzuordnung werden umklassifiziert; ein automatisch gesetztes
+ * processed_at wird nicht gelöscht, sondern in legacy_processed_at gesichert.
+ */
+function reconcileLegacyPaymentEventsLocked(db: DatabaseSync) {
+  db.prepare(
+    `UPDATE subscription_events
+     SET legacy_processed_at = COALESCE(legacy_processed_at, processed_at),
+         processed_at = NULL,
+         processing_state = 'ambiguous',
+         reconciliation_note = COALESCE(reconciliation_note, 'legacy_without_attribution'),
+         last_error = COALESCE(last_error, 'legacy_without_attribution')
+     WHERE processing_state = 'legacy' AND user_id IS NULL`,
+  ).run();
 }
 
 function prepare(sql: string): Statement {

@@ -55,9 +55,119 @@ function createPartialSchema() {
   db.close();
 }
 
+type LegacyRow = { id: string; userId: string | null; type: string; eventId: string; createdAt: string };
+
+function createOldRows(rows: LegacyRow[]) {
+  const db = new DatabaseSync(databasePath);
+  db.exec(`
+    CREATE TABLE subscription_events (
+      id TEXT PRIMARY KEY,
+      user_id TEXT,
+      provider TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      provider_event_id TEXT UNIQUE,
+      payload TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+  const insert = db.prepare(
+    `INSERT INTO subscription_events (id, user_id, provider, event_type, provider_event_id, payload, created_at)
+     VALUES (?, ?, 'stripe', ?, ?, '{}', ?)`,
+  );
+  for (const row of rows) {
+    insert.run(row.id, row.userId, row.type, row.eventId, row.createdAt);
+  }
+  db.close();
+}
+
+function createR1Schema() {
+  const db = new DatabaseSync(databasePath);
+  db.exec(`
+    CREATE TABLE schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
+    CREATE TABLE subscription_events (
+      id TEXT PRIMARY KEY,
+      user_id TEXT,
+      provider TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      provider_event_id TEXT UNIQUE,
+      payload TEXT NOT NULL,
+      processed_at TEXT,
+      processing_state TEXT NOT NULL DEFAULT 'legacy',
+      claim_owner TEXT,
+      claim_expires_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO schema_migrations (id, applied_at) VALUES ('wp01_payment_events_v1', '2026-01-05T00:00:00.000Z');
+  `);
+  const insert = db.prepare(
+    `INSERT INTO subscription_events
+       (id, user_id, provider, event_type, provider_event_id, payload, processed_at, processing_state, created_at)
+     VALUES (?, ?, 'stripe', ?, ?, '{}', ?, ?, ?)`,
+  );
+  // R1 hatte bei user_id NULL automatisch processed_at gesetzt und legacy belassen.
+  insert.run("r1-legacy-null", null, "customer.subscription.updated", "evt_r1_legacy_null", "2026-01-06T00:00:00.000Z", "legacy", "2026-01-06T00:00:00.000Z");
+  insert.run("r1-legacy-user", "legacy-user", "invoice.paid", "evt_r1_legacy_user", "2026-01-06T00:01:00.000Z", "legacy", "2026-01-06T00:01:00.000Z");
+  insert.run("r1-pending", null, "customer.subscription.updated", "evt_r1_pending", null, "pending", "2026-01-06T00:02:00.000Z");
+  insert.run("r1-done", "legacy-user", "invoice.paid", "evt_r1_done", "2026-01-06T00:03:00.000Z", "done", "2026-01-06T00:03:00.000Z");
+  insert.run("r1-ambiguous", null, "invoice.paid", "evt_r1_ambiguous", null, "ambiguous", "2026-01-06T00:04:00.000Z");
+  db.close();
+}
+
 function prepare() {
   if (mode === "old-schema" || mode === "rollback") createOldSchema();
   if (mode === "partial-schema") createPartialSchema();
+  if (mode === "r1-migration") createR1Schema();
+  if (mode === "old-code-success") {
+    createOldRows([
+      {
+        id: "legacy-success",
+        userId: "legacy-user",
+        type: "invoice.paid",
+        eventId: "evt_legacy_success",
+        createdAt: "2026-01-07T00:00:00.000Z",
+      },
+    ]);
+  }
+  if (mode === "old-code-abort-insert") {
+    createOldRows([
+      {
+        id: "legacy-abort-insert",
+        userId: null,
+        type: "customer.subscription.updated",
+        eventId: "evt_legacy_abort_insert",
+        createdAt: "2026-01-07T00:01:00.000Z",
+      },
+    ]);
+  }
+  if (mode === "old-code-abort-effect") {
+    createOldRows([
+      {
+        id: "legacy-abort-effect",
+        userId: null,
+        type: "invoice.paid",
+        eventId: "evt_legacy_abort_effect",
+        createdAt: "2026-01-07T00:02:00.000Z",
+      },
+    ]);
+  }
+  if (mode === "old-code-mail-effect") {
+    createOldRows([
+      {
+        id: "legacy-mail-abort",
+        userId: null,
+        type: "invoice.payment_failed",
+        eventId: "evt_legacy_mail_abort",
+        createdAt: "2026-01-07T00:03:00.000Z",
+      },
+      {
+        id: "legacy-mail-marker",
+        userId: "legacy-user",
+        type: "mail.sent",
+        eventId: "mail:payment-failed:legacy-user:evt_legacy_mail_abort",
+        createdAt: "2026-01-07T00:03:01.000Z",
+      },
+    ]);
+  }
 }
 
 prepare();
@@ -85,6 +195,10 @@ function markerCount() {
   return get<{ c: number }>(`SELECT COUNT(*) AS c FROM schema_migrations WHERE id = 'wp01_payment_events_v1'`)!.c;
 }
 
+function markerV2Count() {
+  return get<{ c: number }>(`SELECT COUNT(*) AS c FROM schema_migrations WHERE id = 'wp01_payment_events_v2'`)!.c;
+}
+
 function seedUserAndSub(userId: string) {
   const at = nowIso();
   run(
@@ -108,14 +222,36 @@ function seedUserAndSub(userId: string) {
 
 if (mode === "old-schema") {
   assert.equal(markerCount(), 1);
-  const rows = all<{ id: string; processing_state: string; processed_at: string | null; created_at: string }>(
-    `SELECT id, processing_state, processed_at, created_at FROM subscription_events ORDER BY id`,
+  assert.equal(markerV2Count(), 1);
+  const rows = all<{
+    id: string;
+    processing_state: string;
+    processed_at: string | null;
+    legacy_processed_at: string | null;
+    created_at: string;
+    reconciliation_note: string | null;
+  }>(
+    `SELECT id, processing_state, processed_at, legacy_processed_at, created_at, reconciliation_note
+     FROM subscription_events ORDER BY id`,
   );
   assert.equal(rows.length, 2);
   for (const row of rows) {
-    assert.equal(row.processing_state, "legacy");
-    assert.equal(row.processed_at, row.created_at, "Altbestand gilt als verarbeitet");
+    assert.equal(row.processing_state, "ambiguous", "Altbestand ohne Benutzerzuordnung ist nicht als erledigt nachweisbar");
+    assert.equal(row.processed_at, null, "kein automatischer Abschlussnachweis");
+    assert.equal(row.legacy_processed_at, null, "Altcode hatte keinen processed_at-Wert; nichts zu sichern");
+    assert.equal(row.reconciliation_note, "legacy_without_attribution");
   }
+  // Eine erneute Zustellung darf nicht als erledigtes Duplikat verschwinden.
+  seedUserAndSub("old-user");
+  const replay = await applyStripeEvent({
+    id: "evt_old_1",
+    type: "customer.subscription.updated",
+    created: 1_800_000_000,
+    data: { object: { id: "sub_old", customer: "cus_old", status: "canceled" } },
+  });
+  assert.equal(replay.handled, false);
+  assert.equal((replay as { reason?: string }).reason, "ambiguous");
+  assert.equal(get<{ status: string }>(`SELECT status FROM subscriptions WHERE user_id = 'old-user'`)!.status, "active");
   const cols = all<{ name: string }>(`PRAGMA table_info(subscription_events)`).map((r) => r.name);
   for (const name of ["processed_at", "processing_state", "claim_owner", "claim_expires_at"]) {
     assert.ok(cols.includes(name), `Spalte ${name} muss existieren`);
@@ -129,13 +265,22 @@ if (mode === "old-schema") {
 } else if (mode === "repeated") {
   // Zweiter Start auf derselben Datenbank: Marker bleibt einmalig, Daten unverändert.
   assert.equal(markerCount(), 1);
-  const rows = all<{ id: string; processing_state: string; processed_at: string | null; created_at: string }>(
-    `SELECT id, processing_state, processed_at, created_at FROM subscription_events ORDER BY id`,
+  assert.equal(markerV2Count(), 1);
+  const rows = all<{
+    id: string;
+    processing_state: string;
+    processed_at: string | null;
+    legacy_processed_at: string | null;
+    created_at: string;
+  }>(
+    `SELECT id, processing_state, processed_at, legacy_processed_at, created_at
+     FROM subscription_events ORDER BY id`,
   );
   assert.equal(rows.length, 2);
   for (const row of rows) {
-    assert.equal(row.processing_state, "legacy");
-    assert.equal(row.processed_at, row.created_at);
+    assert.equal(row.processing_state, "ambiguous");
+    assert.equal(row.processed_at, null);
+    assert.equal(row.legacy_processed_at, null);
   }
   integrity();
 } else if (mode === "partial-schema") {
@@ -208,11 +353,18 @@ if (mode === "old-schema") {
      VALUES ('old-code-evt', 'rollback-user', 'stripe', 'customer.subscription.updated', 'evt_rollback', '{}', ?)`,
     nowIso(),
   );
+  // Altcode bricht nach dem Insert ab (user_id bleibt NULL).
+  run(
+    `INSERT INTO subscription_events (id, user_id, provider, event_type, provider_event_id, payload, created_at)
+     VALUES ('old-code-abort', NULL, 'stripe', 'invoice.paid', 'evt_rollback_abort', '{}', ?)`,
+    nowIso(),
+  );
   const oldRow = get<{ processing_state: string; processed_at: string | null }>(
     `SELECT processing_state, processed_at FROM subscription_events WHERE id = 'old-code-evt'`,
   )!;
   assert.equal(oldRow.processing_state, "legacy", "Altcode-Insert erhält Default legacy");
   assert.equal(oldRow.processed_at, null);
+  assert.equal(markerV2Count(), 1);
 
   // Erneutes Upgrade: das vom Altcode angewendete Ereignis darf nicht erneut
   // laufen, auch wenn processed_at NULL ist.
@@ -257,6 +409,186 @@ if (mode === "old-schema") {
       .processing_state,
     "done",
   );
+  integrity();
+} else if (mode === "r1-migration") {
+  // Bereits vollständig ausgeführte R1-Migration: Marker v1 vorhanden, R2
+  // ergänzt v2 und reklassifiziert nur legacy ohne Abschlussnachweis.
+  assert.equal(markerCount(), 1);
+  assert.equal(markerV2Count(), 1);
+  const nullRow = get<{
+    processing_state: string;
+    processed_at: string | null;
+    legacy_processed_at: string | null;
+    reconciliation_note: string | null;
+  }>(
+    `SELECT processing_state, processed_at, legacy_processed_at, reconciliation_note
+     FROM subscription_events WHERE id = 'r1-legacy-null'`,
+  )!;
+  assert.equal(nullRow.processing_state, "ambiguous");
+  assert.equal(nullRow.processed_at, null);
+  assert.equal(nullRow.legacy_processed_at, "2026-01-06T00:00:00.000Z", "R1- processed_at bleibt gesichert");
+  assert.equal(nullRow.reconciliation_note, "legacy_without_attribution");
+  const userRow = get<{ processing_state: string; processed_at: string | null; legacy_processed_at: string | null }>(
+    `SELECT processing_state, processed_at, legacy_processed_at FROM subscription_events WHERE id = 'r1-legacy-user'`,
+  )!;
+  assert.equal(userRow.processing_state, "legacy", "zugeordnete R1-Zeile bleibt abgeschlossen");
+  assert.equal(userRow.processed_at, "2026-01-06T00:01:00.000Z");
+  assert.equal(userRow.legacy_processed_at, null);
+  const doneRow = get<{ processing_state: string; processed_at: string | null }>(
+    `SELECT processing_state, processed_at FROM subscription_events WHERE id = 'r1-done'`,
+  )!;
+  assert.equal(doneRow.processing_state, "done");
+  assert.equal(doneRow.processed_at, "2026-01-06T00:03:00.000Z");
+  const ambiguousRow = get<{ processing_state: string; processed_at: string | null }>(
+    `SELECT processing_state, processed_at FROM subscription_events WHERE id = 'r1-ambiguous'`,
+  )!;
+  assert.equal(ambiguousRow.processing_state, "ambiguous");
+  assert.equal(ambiguousRow.processed_at, null);
+  const pendingRow = get<{ processing_state: string; processed_at: string | null }>(
+    `SELECT processing_state, processed_at FROM subscription_events WHERE id = 'r1-pending'`,
+  )!;
+  assert.equal(pendingRow.processing_state, "pending", "offener R1-Vorgang bleibt sichtbar offen");
+  // Recovery ohne event_created erfindet keinen Zeitstempel, sondern markiert
+  // den Altbestand sichtbar zur Abstimmung.
+  const { runPaymentRecovery } = await import("@/lib/payments");
+  const summary = await runPaymentRecovery({ ownerPrefix: "r1-recovery", now: Date.UTC(2026, 6, 3, 12, 0, 0) });
+  assert.ok(summary.ambiguous >= 2);
+  const pendingAfter = get<{ processing_state: string; reconciliation_note: string | null; processed_at: string | null }>(
+    `SELECT processing_state, reconciliation_note, processed_at FROM subscription_events WHERE id = 'r1-pending'`,
+  )!;
+  assert.equal(pendingAfter.processing_state, "ambiguous");
+  assert.equal(pendingAfter.reconciliation_note, "missing_event_created");
+  assert.equal(pendingAfter.processed_at, null);
+  integrity();
+} else if (mode === "old-code-success") {
+  const row = get<{ processing_state: string; processed_at: string | null; user_id: string | null }>(
+    `SELECT processing_state, processed_at, user_id FROM subscription_events WHERE id = 'legacy-success'`,
+  )!;
+  assert.equal(row.processing_state, "legacy");
+  assert.equal(row.user_id, "legacy-user");
+  assert.ok(row.processed_at, "abgeschlossener Altvorgang mit Benutzerzuordnung bleibt erledigt");
+  seedUserAndSub("legacy-user");
+  const replay = await applyStripeEvent({
+    id: "evt_legacy_success",
+    type: "invoice.paid",
+    created: 1_800_000_000,
+    data: { object: { id: "sub-other", customer: "cus_x", status: "canceled" } },
+  });
+  assert.equal(replay.duplicate, true);
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c, 0);
+  integrity();
+} else if (mode === "old-code-abort-insert") {
+  const row = get<{ processing_state: string; processed_at: string | null; user_id: string | null }>(
+    `SELECT processing_state, processed_at, user_id FROM subscription_events WHERE id = 'legacy-abort-insert'`,
+  )!;
+  assert.equal(row.processing_state, "ambiguous");
+  assert.equal(row.processed_at, null);
+  assert.equal(row.user_id, null, "Zuordnung wird nicht erfunden");
+  seedUserAndSub("abort-user");
+  run(`UPDATE subscriptions SET status = 'active' WHERE user_id = 'abort-user'`);
+  const replay = await applyStripeEvent({
+    id: "evt_legacy_abort_insert",
+    type: "customer.subscription.updated",
+    created: 1_800_000_000,
+    data: {
+      object: {
+        id: "sub-abort-user",
+        customer: "cus_abort",
+        status: "canceled",
+        metadata: { userId: "abort-user" },
+      },
+    },
+  });
+  assert.equal(replay.handled, false);
+  assert.equal((replay as { reason?: string }).reason, "ambiguous");
+  assert.equal(
+    get<{ status: string }>(`SELECT status FROM subscriptions WHERE user_id = 'abort-user'`)!.status,
+    "active",
+    "abgebrochener Altvorgang wird nicht automatisch angewendet",
+  );
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c, 0);
+  integrity();
+} else if (mode === "old-code-abort-effect") {
+  seedUserAndSub("effect-user");
+  run(`UPDATE subscriptions SET status = 'past_due' WHERE user_id = 'effect-user'`);
+  const row = get<{ processing_state: string; processed_at: string | null }>(
+    `SELECT processing_state, processed_at FROM subscription_events WHERE id = 'legacy-abort-effect'`,
+  )!;
+  assert.equal(row.processing_state, "ambiguous");
+  assert.equal(row.processed_at, null);
+  const replay = await applyStripeEvent({
+    id: "evt_legacy_abort_effect",
+    type: "invoice.paid",
+    created: 1_800_000_000,
+    data: {
+      object: {
+        id: "sub-effect-user",
+        customer: "cus_effect",
+        status: "active",
+        metadata: { userId: "effect-user" },
+      },
+    },
+  });
+  assert.equal(replay.handled, false);
+  assert.equal((replay as { reason?: string }).reason, "ambiguous");
+  assert.equal(
+    get<{ status: string }>(`SELECT status FROM subscriptions WHERE user_id = 'effect-user'`)!.status,
+    "past_due",
+    "bereits erfolgte Fachänderung bleibt erhalten und wird nicht doppelt angewendet",
+  );
+  integrity();
+} else if (mode === "old-code-mail-effect") {
+  const abort = get<{ processing_state: string; processed_at: string | null }>(
+    `SELECT processing_state, processed_at FROM subscription_events WHERE id = 'legacy-mail-abort'`,
+  )!;
+  assert.equal(abort.processing_state, "ambiguous");
+  assert.equal(abort.processed_at, null);
+  const marker = get<{ processing_state: string; processed_at: string | null; user_id: string | null }>(
+    `SELECT processing_state, processed_at, user_id FROM subscription_events WHERE id = 'legacy-mail-marker'`,
+  )!;
+  assert.equal(marker.processing_state, "legacy", "vorhandene Mailwirkung bleibt abgeschlossen");
+  assert.ok(marker.processed_at);
+  assert.equal(marker.user_id, "legacy-user");
+  seedUserAndSub("mail-user");
+  const replay = await applyStripeEvent({
+    id: "evt_legacy_mail_abort",
+    type: "invoice.payment_failed",
+    created: 1_800_000_000,
+    data: { object: { id: "sub-mail-user", customer: "cus_x", status: "past_due" } },
+  });
+  assert.equal(replay.handled, false);
+  assert.equal((replay as { reason?: string }).reason, "ambiguous");
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c, 0, "keine doppelte Mail");
+  integrity();
+} else if (mode === "rollback-reopen") {
+  // Nach dem Rollback-Zustand startet R2 erneut: der abgebrochene Altcode-Insert
+  // ohne Zuordnung wird sichtbar mehrdeutig; der erfolgreiche bleibt legacy.
+  assert.equal(markerCount(), 1);
+  assert.equal(markerV2Count(), 1);
+  const aborted = get<{ processing_state: string; processed_at: string | null; reconciliation_note: string | null }>(
+    `SELECT processing_state, processed_at, reconciliation_note FROM subscription_events WHERE id = 'old-code-abort'`,
+  )!;
+  assert.equal(aborted.processing_state, "ambiguous");
+  assert.equal(aborted.processed_at, null);
+  assert.equal(aborted.reconciliation_note, "legacy_without_attribution");
+  const success = get<{ processing_state: string; processed_at: string | null; user_id: string | null }>(
+    `SELECT processing_state, processed_at, user_id FROM subscription_events WHERE id = 'old-code-evt'`,
+  )!;
+  assert.equal(success.processing_state, "legacy");
+  assert.equal(success.user_id, "rollback-user");
+  assert.equal(success.processed_at, null, "Altcode schreibt kein processed_at; Zuordnung ist Abschlussnachweis");
+  const done = get<{ processing_state: string }>(
+    `SELECT processing_state FROM subscription_events WHERE provider_event_id = 'evt_open_upgrade'`,
+  )!;
+  assert.equal(done.processing_state, "done");
+  integrity();
+} else if (mode === "concurrent-start") {
+  assert.equal(markerCount(), 1);
+  assert.equal(markerV2Count(), 1);
+  const cols = all<{ name: string }>(`PRAGMA table_info(subscription_events)`).map((r) => r.name);
+  for (const name of ["processed_at", "processing_state", "event_created", "processing_attempts", "reconciliation_note"]) {
+    assert.ok(cols.includes(name), `Spalte ${name} sichtbar nach Sperre`);
+  }
   integrity();
 } else {
   throw new Error(`Unbekannter Fall: ${mode}`);

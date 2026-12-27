@@ -163,7 +163,7 @@ export function applyVerifiedReceipt(params: {
     run(
       `UPDATE subscriptions SET plan = 'premium', status = ?, channel = 'amazon', provider = 'amazon',
          provider_customer_id = ?, provider_subscription_id = ?, current_period_end = ?,
-         cancel_at_period_end = ?, updated_at = ?
+         cancel_at_period_end = ?, state_version = state_version + 1, updated_at = ?
        WHERE user_id = ?`,
       state.status,
       params.appUserId,
@@ -212,7 +212,8 @@ export function applyCanceledReceipt(params: { userId: string; receiptId: string
     if (subscription && subscription.channel === "amazon") {
       run(
         `UPDATE subscriptions SET status = 'canceled', cancel_at_period_end = 0,
-           current_period_end = COALESCE(current_period_end, ?), updated_at = ?
+           current_period_end = COALESCE(current_period_end, ?),
+           state_version = state_version + 1, updated_at = ?
          WHERE user_id = ?`,
         at,
         at,

@@ -1,8 +1,10 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { get, nowIso, run, transaction } from "./db";
+import { all, get, nowIso, run, transaction } from "./db";
 import { freeDeviceLimit, revokeDevicesOverLimit } from "./device-access";
 import { env, isBillingConfigured } from "./env";
 import {
+  OUTBOX_MAX_TOTAL_ATTEMPTS,
+  cancelOutboxMailByDedupeKey,
   paymentFailedMail,
   paymentFailedSupportNotice,
   paymentRecoveredMail,
@@ -73,6 +75,8 @@ export type Subscription = {
   retention_outcome?: "accepted" | "declined" | null;
   retention_decided_at?: string | null;
   event_watermark?: string | null;
+  /** Fachliche Revision; jede Status-/Identitätsänderung erhöht sie (R2). */
+  state_version?: number;
 };
 
 type StripeSubscriptionObject = {
@@ -195,13 +199,19 @@ function patchSubscription(
     plan?: string | null;
     billingInterval?: "month" | "year" | null;
   },
-) {
+  expectedVersion?: number,
+): { version: number; changed: boolean } {
   const current = ensureSubscription(userId);
-  run(
+  const currentVersion = current.state_version ?? 0;
+  if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
+    throw new SubscriptionStateChangedError();
+  }
+  const result = run(
     `UPDATE subscriptions SET status = ?, provider = 'stripe', channel = 'web',
        provider_customer_id = ?, provider_subscription_id = ?, current_period_end = ?,
-       cancel_at_period_end = ?, price_cents = ?, provider_price_id = ?, plan = ?, billing_interval = ?, updated_at = ?
-     WHERE user_id = ?`,
+       cancel_at_period_end = ?, price_cents = ?, provider_price_id = ?, plan = ?, billing_interval = ?,
+       state_version = state_version + 1, updated_at = ?
+     WHERE user_id = ?${expectedVersion !== undefined ? " AND state_version = ?" : ""}`,
     patch.status ?? current.status,
     patch.customerId === undefined ? current.provider_customer_id : patch.customerId,
     patch.subscriptionId === undefined ? current.provider_subscription_id : patch.subscriptionId,
@@ -219,7 +229,18 @@ function patchSubscription(
       : patch.billingInterval,
     nowIso(),
     userId,
+    ...(expectedVersion !== undefined ? [expectedVersion] : []),
   );
+  if (Number(result.changes ?? 0) !== 1) throw new SubscriptionStateChangedError();
+  return { version: currentVersion + 1, changed: true };
+}
+
+/** Signalisiert eine zwischenzeitliche Änderung des Abonnements (R1-03). */
+class SubscriptionStateChangedError extends Error {
+  constructor() {
+    super("subscription state changed");
+    this.name = "SubscriptionStateChangedError";
+  }
 }
 
 async function fetchSubscription(subscriptionId: string) {
@@ -335,7 +356,7 @@ export async function createWebCheckout(params: {
     run(
       `UPDATE subscriptions
        SET status = 'pending', provider = 'stripe', channel = 'web',
-           coupon_id = COALESCE(?, coupon_id), updated_at = ?
+           coupon_id = COALESCE(?, coupon_id), state_version = state_version + 1, updated_at = ?
        WHERE user_id = ?`,
       params.couponId ?? null,
       nowIso(),
@@ -395,6 +416,8 @@ export type StripeEvent = {
 
 /** Lease-Dauer eines Verarbeitungs-Claims; danach darf ein Retry übernehmen. */
 export const EVENT_CLAIM_LEASE_MS = 60_000;
+/** Obergrenze automatischer Wiederanläufe je Ereignis (R2 8.2). */
+export const MAX_EVENT_ATTEMPTS = 5;
 
 const SUPPORTED_STRIPE_EVENTS = new Set([
   "checkout.session.completed",
@@ -447,7 +470,8 @@ export function markSubscriptionWatermark(userId: string, atIso: string) {
      SET event_watermark = CASE
        WHEN event_watermark IS NULL OR event_watermark < ? THEN ?
        ELSE event_watermark
-     END
+     END,
+     state_version = state_version + 1
      WHERE user_id = ?`,
     atIso,
     atIso,
@@ -580,6 +604,87 @@ export function queueStoreSubscriptionEndedTx(input: {
   return { claimed: true, outboxId: queued.id };
 }
 
+/**
+ * Identität einer Stripe-Rechnung (R2 R1-04). Ohne Rechnungs-ID ist keine
+ * belastbare Konfliktlösung möglich; dann bleibt die Zeitstempelprüfung aktiv.
+ */
+function invoiceIdOf(object: Record<string, unknown>): string | null {
+  if (typeof object.id === "string" && object.id.trim()) return object.id.trim();
+  if (typeof object.invoice === "string" && object.invoice.trim()) return object.invoice.trim();
+  return null;
+}
+
+function invoiceSubscriptionId(object: Record<string, unknown>): string | null {
+  return idOf(object.subscription) ?? (typeof object.id === "string" && object.object === "subscription" ? object.id : null);
+}
+
+type InvoiceStateRow = {
+  provider: string;
+  invoice_id: string;
+  user_id: string;
+  subscription_id: string | null;
+  paid_event_id: string | null;
+  paid_created: string | null;
+  failed_event_id: string | null;
+  failed_created: string | null;
+  failed_attempt: number | null;
+  state: string;
+};
+
+function getInvoiceState(invoiceId: string): InvoiceStateRow | undefined {
+  return get<InvoiceStateRow>(
+    `SELECT provider, invoice_id, user_id, subscription_id, paid_event_id, paid_created,
+            failed_event_id, failed_created, failed_attempt, state
+     FROM subscription_invoice_states WHERE provider = 'stripe' AND invoice_id = ?`,
+    invoiceId,
+  );
+}
+
+function saveInvoiceState(row: {
+  invoiceId: string;
+  userId: string;
+  subscriptionId: string | null;
+  paidEventId?: string | null;
+  paidCreated?: string | null;
+  failedEventId?: string | null;
+  failedCreated?: string | null;
+  failedAttempt?: number | null;
+  state: string;
+  note?: string | null;
+  at: string;
+}) {
+  run(
+    `INSERT INTO subscription_invoice_states
+       (provider, invoice_id, user_id, subscription_id, paid_event_id, paid_created, paid_at,
+        failed_event_id, failed_created, failed_attempt, state, reconciliation_note, updated_at)
+     VALUES ('stripe', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(provider, invoice_id) DO UPDATE SET
+       user_id = excluded.user_id,
+       subscription_id = excluded.subscription_id,
+       paid_event_id = COALESCE(subscription_invoice_states.paid_event_id, excluded.paid_event_id),
+       paid_created = COALESCE(subscription_invoice_states.paid_created, excluded.paid_created),
+       paid_at = COALESCE(subscription_invoice_states.paid_at, excluded.paid_at),
+       failed_event_id = COALESCE(excluded.failed_event_id, subscription_invoice_states.failed_event_id),
+       failed_created = COALESCE(excluded.failed_created, subscription_invoice_states.failed_created),
+       failed_attempt = COALESCE(excluded.failed_attempt, subscription_invoice_states.failed_attempt),
+       state = excluded.state,
+       reconciliation_note = excluded.reconciliation_note,
+       updated_at = excluded.updated_at`,
+    row.invoiceId,
+    row.userId,
+    row.subscriptionId,
+    row.paidEventId ?? null,
+    row.paidCreated ?? null,
+    row.paidEventId ? row.at : null,
+    row.failedEventId ?? null,
+    row.failedCreated ?? null,
+    row.failedAttempt ?? null,
+    row.state,
+    row.note ?? null,
+    row.at,
+  );
+}
+
 export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeOptions = {}) {
   const now = options.now ?? Date.now();
   const owner = options.owner ?? randomUUID();
@@ -593,12 +698,14 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
   const inserted = run(
     `INSERT OR IGNORE INTO subscription_events
        (id, user_id, provider, event_type, provider_event_id, payload, processed_at,
-        processing_state, claim_owner, claim_expires_at, created_at)
-     VALUES (?, NULL, 'stripe', ?, ?, ?, NULL, 'pending', NULL, NULL, ?)`,
+        processing_state, claim_owner, claim_expires_at, event_created,
+        processing_attempts, created_at)
+     VALUES (?, NULL, 'stripe', ?, ?, ?, NULL, 'pending', NULL, NULL, ?, 1, ?)`,
     randomUUID(),
     event.type,
     event.id,
     JSON.stringify(event.data.object).slice(0, 200_000),
+    eventTime,
     nowText,
   );
   let claimed = false;
@@ -615,10 +722,12 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
   } else {
     const existing = get<{
       processing_state: string;
+      processing_attempts: number;
+      user_id: string | null;
       processed_at: string | null;
       claim_expires_at: string | null;
     }>(
-      `SELECT processing_state, processed_at, claim_expires_at
+      `SELECT processing_state, processing_attempts, user_id, processed_at, claim_expires_at
        FROM subscription_events WHERE provider_event_id = ?`,
       event.id,
     );
@@ -627,21 +736,44 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
     if (state === "ambiguous") {
       return { handled: false, reason: "ambiguous" as const, duplicate: true as const };
     }
-    if (state === "legacy" || state === "done" || state === "ignored") {
+    if (state === "legacy") {
+      // Defensive Absicherung, falls eine Altcode-Zeile vor dem Startup-
+      // Abgleich eintrifft: ohne Benutzerzuordnung ist sie nicht erledigt.
+      if (!existing.user_id) {
+        return { handled: false, reason: "ambiguous" as const, duplicate: true as const };
+      }
+      return { handled: true, duplicate: true as const };
+    }
+    if (state === "done" || state === "ignored") {
       return { handled: true, duplicate: true as const };
     }
     const leaseExpired =
       !existing.claim_expires_at || Date.parse(existing.claim_expires_at) <= now;
     if (state === "pending" || (state === "processing" && leaseExpired)) {
+      const attempts = existing.processing_attempts ?? 0;
+      if (attempts >= MAX_EVENT_ATTEMPTS) {
+        run(
+          `UPDATE subscription_events
+           SET processing_state = 'ambiguous', reconciliation_note = 'retry_exhausted',
+               last_error = COALESCE(last_error, 'retry_exhausted'),
+               claim_owner = NULL, claim_expires_at = NULL
+           WHERE provider_event_id = ? AND processed_at IS NULL`,
+          event.id,
+        );
+        return { handled: false, reason: "retry_exhausted" as const, duplicate: true as const };
+      }
       const result = run(
         `UPDATE subscription_events
-         SET processing_state = 'processing', claim_owner = ?, claim_expires_at = ?
+         SET processing_state = 'processing', claim_owner = ?, claim_expires_at = ?,
+             event_created = COALESCE(event_created, ?),
+             processing_attempts = processing_attempts + 1, last_error = NULL
          WHERE provider_event_id = ? AND processed_at IS NULL
            AND (processing_state = 'pending' OR
                 (processing_state = 'processing' AND
                  (claim_expires_at IS NULL OR claim_expires_at <= ?)))`,
         owner,
         leaseText,
+        eventTime,
         event.id,
         nowText,
       );
@@ -650,12 +782,14 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
     if (!claimed) return { handled: true, duplicate: true as const };
   }
 
-  const releaseClaim = () =>
+  const releaseClaim = (errorText?: string) =>
     run(
       `UPDATE subscription_events
-       SET processing_state = 'pending', claim_owner = NULL, claim_expires_at = NULL
+       SET processing_state = 'pending', claim_owner = NULL, claim_expires_at = NULL,
+           last_error = COALESCE(?, last_error)
        WHERE provider_event_id = ? AND processing_state = 'processing'
          AND claim_owner = ? AND processed_at IS NULL`,
+      errorText ? errorText.slice(0, 500) : null,
       event.id,
       owner,
     );
@@ -673,7 +807,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
     if (!userId) {
       // Für die Abstimmung gespeichert, aber nicht zuordenbar: Claim wieder
       // freigeben, damit ein späterer Retry erneut prüfen kann.
-      releaseClaim();
+      releaseClaim("no_user");
       return { handled: false, reason: "no_user" as const, duplicate: false as const };
     }
 
@@ -748,26 +882,75 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
       }
 
       const previousSub = ensureSubscription(userId);
-
-      // Verspätetes älteres Ereignis: nicht anwenden, aber als ignoriert
-      // abschließen, damit Retries nicht endlos erneut laufen.
-      if (previousSub.event_watermark && eventTime < previousSub.event_watermark) {
+      const markIgnored = (note: string) => {
         const marked = run(
           `UPDATE subscription_events
            SET user_id = ?, processed_at = ?, processing_state = 'ignored',
-               claim_owner = NULL, claim_expires_at = NULL
+               claim_owner = NULL, claim_expires_at = NULL,
+               reconciliation_note = COALESCE(reconciliation_note, ?)
            WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
           userId,
           nowText,
+          note,
           event.id,
           owner,
         );
         if (Number(marked.changes ?? 0) !== 1) throw new ClaimLostError();
         return {
           stale: true as const,
+          ambiguous: false as const,
           status: null as SubscriptionStatus | null,
           outboxIds: [] as string[],
         };
+      };
+      const markConflict = (note: string) => {
+        const marked = run(
+          `UPDATE subscription_events
+           SET user_id = ?, processing_state = 'ambiguous', processed_at = NULL,
+               claim_owner = NULL, claim_expires_at = NULL,
+               reconciliation_note = ?, last_error = ?
+           WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
+          userId,
+          note,
+          note,
+          event.id,
+          owner,
+        );
+        if (Number(marked.changes ?? 0) !== 1) throw new ClaimLostError();
+        return {
+          stale: false as const,
+          ambiguous: true as const,
+          ambiguousReason: note,
+          status: null as SubscriptionStatus | null,
+          outboxIds: [] as string[],
+        };
+      };
+
+      // Verspätetes älteres Ereignis: nicht anwenden, aber als ignoriert
+      // abschließen, damit Retries nicht endlos erneut laufen.
+      if (previousSub.event_watermark && eventTime < previousSub.event_watermark) {
+        return markIgnored("older_than_watermark");
+      }
+
+      // Gleichzeitige Kündigung: Eine Kündigung ist für dieselbe Abo-ID ein
+      // Abschluss; ein anderes Ereignis mit identischer Sekunde darf sie nicht
+      // wieder öffnen. Neue Abo-IDs und die Kündigung selbst bleiben zulässig.
+      const eventSubscriptionId =
+        event.type === "checkout.session.completed"
+          ? checkoutInfo!.subscriptionId
+          : invoiceSubscriptionId(object) ??
+            idOf(object.subscription) ??
+            (typeof object.id === "string" ? object.id : null);
+      if (
+        previousSub.event_watermark === eventTime &&
+        previousSub.status === "canceled" &&
+        previousSub.provider === "stripe" &&
+        eventSubscriptionId &&
+        previousSub.provider_subscription_id === eventSubscriptionId &&
+        event.type !== "customer.subscription.deleted" &&
+        event.type !== "customer.subscription.created"
+      ) {
+        return markIgnored("equal_timestamp_after_cancellation");
       }
 
       const outboxIds: string[] = [];
@@ -856,18 +1039,68 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
           const lines = object.lines as
             | { data?: { period?: { end?: number } }[] }
             | undefined;
+          const invoiceId = invoiceIdOf(object);
+          const invoiceSubId = invoiceSubscriptionId(object) ?? previousSub.provider_subscription_id;
+          const fact = invoiceId ? getInvoiceState(invoiceId) : undefined;
+          if (fact && fact.user_id !== userId) {
+            return markConflict("invoice_user_mismatch");
+          }
+          const sameSecondFailure =
+            fact?.failed_event_id && fact.failed_created === eventTime ? fact : null;
+          let suppressRecovery = Boolean(fact?.paid_event_id);
+          if (sameSecondFailure?.failed_event_id) {
+            // paid und payment_failed derselben Rechnung in derselben Sekunde:
+            // Der belegte Zahlungserfolg gewinnt. Noch nicht gesendete
+            // Fehlermails dieses Fehlversuchs werden ungültig; eine bereits
+            // gesendete Mail kann nicht zurückgeholt werden (dokumentiert).
+            const failedAttempt = sameSecondFailure.failed_attempt ?? 1;
+            cancelOutboxMailByDedupeKey(
+              `mail:payment-failed:${userId}:${sameSecondFailure.failed_event_id}`,
+              "superseded by invoice.paid (same timestamp)",
+            );
+            cancelOutboxMailByDedupeKey(
+              `mail:payment-failed:${userId}:${invoiceId ?? event.id}:${failedAttempt}`,
+              "superseded by invoice.paid (same timestamp)",
+            );
+            if (failedAttempt === 2) {
+              cancelOutboxMailByDedupeKey(
+                `mail:payment-failed-support:${userId}:${sameSecondFailure.failed_event_id}`,
+                "superseded by invoice.paid (same timestamp)",
+              );
+              cancelOutboxMailByDedupeKey(
+                `mail:payment-failed-support:${userId}:${invoiceId ?? event.id}:${failedAttempt}`,
+                "superseded by invoice.paid (same timestamp)",
+              );
+            }
+            suppressRecovery = true;
+          }
           const wasPastDue = effectiveStatus(previousSub) === "past_due";
           status = "active";
           patchSubscription(userId, {
             status,
             customerId: idOf(object.customer),
+            subscriptionId: invoiceSubId ?? undefined,
             periodEnd: isoFromSeconds(lines?.data?.[0]?.period?.end) ?? undefined,
             cancelAtPeriodEnd: false,
           });
-          if (wasPastDue) {
+          if (invoiceId) {
+            saveInvoiceState({
+              invoiceId,
+              userId,
+              subscriptionId: invoiceSubId,
+              paidEventId: event.id,
+              paidCreated: eventTime,
+              state: "paid",
+              note: sameSecondFailure ? "paid_wins_same_timestamp" : null,
+              at: nowText,
+            });
+          }
+          if (wasPastDue && !suppressRecovery) {
             const user = userContact(userId);
             if (user) {
-              const key = `mail:payment-recovered:${userId}:${event.id}`;
+              const key = invoiceId
+                ? `mail:payment-recovered:${userId}:${invoiceId}`
+                : `mail:payment-recovered:${userId}:${event.id}`;
               if (claimMailMarkerTx(userId, key)) {
                 const queued = enqueueMailSync(
                   {
@@ -884,16 +1117,49 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
           break;
         }
         case "invoice.payment_failed": {
+          const invoiceId = invoiceIdOf(object);
+          const invoiceSubId = invoiceSubscriptionId(object) ?? previousSub.provider_subscription_id;
+          const fact = invoiceId ? getInvoiceState(invoiceId) : undefined;
+          if (fact && fact.user_id !== userId) {
+            return markConflict("invoice_user_mismatch");
+          }
+          if (fact?.paid_event_id) {
+            // Ein nachweislich bezahlter Rechnungsvorgang wird nicht durch einen
+            // verspäteten Fehlversuch derselben Rechnung zurückgesetzt. Bei
+            // gleichem oder älterem Zeitstempel ist der Fehlversuch überholt;
+            // ein angeblich neuerer Fehlversuch derselben bezahlten Rechnung
+            // ist ein unklarer Konflikt und geht in die Abstimmung.
+            if (!fact.paid_created || eventTime <= fact.paid_created) {
+              return markIgnored("invoice_already_paid");
+            }
+            return markConflict("invoice_paid_then_failed_later");
+          }
           status = "past_due";
           patchSubscription(userId, {
             status,
             customerId: idOf(object.customer),
+            subscriptionId: invoiceSubId ?? undefined,
           });
           const attemptCount =
             typeof object.attempt_count === "number" ? object.attempt_count : 1;
+          if (invoiceId) {
+            saveInvoiceState({
+              invoiceId,
+              userId,
+              subscriptionId: invoiceSubId,
+              failedEventId: event.id,
+              failedCreated: eventTime,
+              failedAttempt: attemptCount,
+              state: "failed",
+              at: nowText,
+            });
+          }
+          const mailScope = invoiceId
+            ? `${userId}:${invoiceId}:${attemptCount}`
+            : `${userId}:${event.id}`;
           const user = userContact(userId);
           if (user && attemptCount <= 1) {
-            const key = `mail:payment-failed:${userId}:${event.id}`;
+            const key = `mail:payment-failed:${mailScope}`;
             if (claimMailMarkerTx(userId, key)) {
               const queued = enqueueMailSync(
                 {
@@ -914,7 +1180,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
                     dateStyle: "long",
                   })
                 : null;
-            const key = `mail:payment-failed-support:${userId}:${event.id}`;
+            const key = `mail:payment-failed-support:${mailScope}`;
             if (claimMailMarkerTx(userId, key)) {
               const queued = enqueueMailSync(
                 {
@@ -953,8 +1219,22 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         owner,
       );
       if (Number(finished.changes ?? 0) !== 1) throw new ClaimLostError();
-      return { stale: false as const, status, outboxIds };
+      return {
+        stale: false as const,
+        ambiguous: false as const,
+        ambiguousReason: null,
+        status,
+        outboxIds,
+      };
     });
+
+    if (outcome.ambiguous) {
+      return {
+        handled: false,
+        duplicate: false as const,
+        reason: outcome.ambiguousReason ?? "conflict",
+      };
+    }
 
     // Zustellung ausschließlich nach dem Commit und außerhalb der Transaktion.
     for (const id of outcome.outboxIds) {
@@ -970,7 +1250,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
     // Prozessabbruch lässt die Lease absichtlich stehen.
     if (!options.simulateCrash) {
       try {
-        releaseClaim();
+        releaseClaim(error instanceof Error ? error.message : String(error));
       } catch {
         // Datenbank nicht erreichbar: Lease läuft ohnehin ab.
       }
@@ -1023,7 +1303,13 @@ export type ReconcileOutcome =
   | { ok: true; status: SubscriptionStatus }
   | {
       ok: false;
-      code: "not_configured" | "not_found" | "forbidden" | "not_complete" | "provider_error";
+      code:
+        | "not_configured"
+        | "not_found"
+        | "forbidden"
+        | "not_complete"
+        | "provider_error"
+        | "stale";
       message: string;
     };
 
@@ -1043,6 +1329,14 @@ export async function reconcileCheckoutSession(
       message: "Die Zahlungsabwicklung ist nicht konfiguriert.",
     };
   }
+
+  // Vor der ersten externen Abfrage den Ausgangszustand festhalten. Jede
+  // Status-/Identitätsänderung während der Wartezeit erhöht state_version und
+  // lässt die verspätete Checkout-Antwort scheitern (R1-03).
+  const snapshot = ensureSubscription(userId);
+  const snapshotVersion = snapshot.state_version ?? 0;
+  const snapshotProvider = snapshot.provider;
+  const snapshotSubId = snapshot.provider_subscription_id;
 
   let response: Response;
   try {
@@ -1102,32 +1396,79 @@ export async function reconcileCheckoutSession(
   const status = subscription ? mapStripeStatus(subscription.status) : "pending";
   const periodEnd = isoFromSeconds(subscription?.current_period_end) ?? null;
   const outboxIds: string[] = [];
-  transaction(() => {
-    patchSubscription(userId, {
-      status,
-      customerId: idOf(session.customer),
-      subscriptionId,
-      periodEnd: periodEnd ?? undefined,
-      cancelAtPeriodEnd: Boolean(subscription?.cancel_at_period_end),
-    });
-    if (status === "active" && session.id) {
-      const id = queuePurchaseConfirmationTx({
+  const watermark =
+    typeof session.created === "number" && Number.isFinite(session.created)
+      ? new Date(Math.floor(session.created) * 1000).toISOString()
+      : eventWatermark();
+  let stale = false;
+  let staleMessage = "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.";
+  try {
+    transaction(() => {
+      const current = ensureSubscription(userId);
+      const currentVersion = current.state_version ?? 0;
+      const identicalConfirmation =
+        status === "active" &&
+        effectiveStatus(current) === "active" &&
+        current.provider === "stripe" &&
+        subscriptionId !== null &&
+        current.provider_subscription_id === subscriptionId;
+      const changed =
+        currentVersion !== snapshotVersion ||
+        current.provider !== snapshotProvider ||
+        current.provider_subscription_id !== snapshotSubId;
+      if (changed) {
+        // Zwei parallele Bestätigungen desselben aktiven Checkouts dürfen
+        // beide erfolgreich sein, ohne eine zweite Mail zu erzeugen. Jede
+        // andere zwischenzeitliche Änderung (Kündigung, Webhook, Admin,
+        // Anbieterwechsel) verwirft die verspätete Antwort.
+        if (!identicalConfirmation) {
+          stale = true;
+          return;
+        }
+        stale = false;
+        return;
+      }
+      if (
+        current.event_watermark &&
+        (watermark < current.event_watermark ||
+          (watermark === current.event_watermark &&
+            effectiveStatus(current) === "canceled" &&
+            current.provider_subscription_id === subscriptionId))
+      ) {
+        stale = true;
+        staleMessage = "Diese Checkout-Antwort ist durch ein neueres Ereignis überholt.";
+        return;
+      }
+      patchSubscription(
         userId,
-        sessionId: session.id,
-        subscriptionId,
-        periodEnd,
-        correlationId: `reconcile:${session.id}`,
-      });
-      if (id) outboxIds.push(id);
-      // Erst ein aktiver Abschluss setzt das Wasserzeichen; ein noch
-      // ausstehender Checkout darf spätere Stripe-Ereignisse nicht blockieren.
-      const watermark =
-        typeof session.created === "number" && Number.isFinite(session.created)
-          ? new Date(Math.floor(session.created) * 1000).toISOString()
-          : eventWatermark();
-      markSubscriptionWatermark(userId, watermark);
-    }
-  });
+        {
+          status,
+          customerId: idOf(session.customer),
+          subscriptionId,
+          periodEnd: periodEnd ?? undefined,
+          cancelAtPeriodEnd: Boolean(subscription?.cancel_at_period_end),
+        },
+        snapshotVersion,
+      );
+      if (status === "active" && session.id) {
+        const id = queuePurchaseConfirmationTx({
+          userId,
+          sessionId: session.id,
+          subscriptionId,
+          periodEnd,
+          correlationId: `reconcile:${session.id}`,
+        });
+        if (id) outboxIds.push(id);
+        // Erst ein aktiver Abschluss setzt das Wasserzeichen; ein noch
+        // ausstehender Checkout darf spätere Stripe-Ereignisse nicht blockieren.
+        markSubscriptionWatermark(userId, watermark);
+      }
+    });
+  } catch (error) {
+    if (error instanceof SubscriptionStateChangedError) return { ok: false, code: "stale", message: staleMessage };
+    throw error;
+  }
+  if (stale) return { ok: false, code: "stale", message: staleMessage };
   for (const id of outboxIds) await deliverOutboxMail(id, 1);
 
   return { ok: true, status };
@@ -1164,6 +1505,8 @@ export async function cancelSubscription(userId: string) {
     };
   }
 
+  const snapshotVersion = subscription.state_version ?? 0;
+  const snapshotSubId = subscription.provider_subscription_id;
   try {
     const response = await stripeRequest(
       `/v1/subscriptions/${encodeURIComponent(subscription.provider_subscription_id)}`,
@@ -1184,20 +1527,46 @@ export async function cancelSubscription(userId: string) {
       };
     }
 
+    let changed = false;
     transaction(() => {
-      patchSubscription(userId, {
-        status: payload?.status ? mapStripeStatus(payload.status) : undefined,
-        cancelAtPeriodEnd: payload?.cancel_at_period_end ?? true,
-        periodEnd: isoFromSeconds(payload?.current_period_end) ?? undefined,
-      });
+      const current = ensureSubscription(userId);
+      if (
+        (current.state_version ?? 0) !== snapshotVersion ||
+        current.provider !== "stripe" ||
+        current.provider_subscription_id !== snapshotSubId
+      ) {
+        changed = true;
+        return;
+      }
+      patchSubscription(
+        userId,
+        {
+          status: payload?.status ? mapStripeStatus(payload.status) : undefined,
+          cancelAtPeriodEnd: payload?.cancel_at_period_end ?? true,
+          periodEnd: isoFromSeconds(payload?.current_period_end) ?? undefined,
+        },
+        snapshotVersion,
+      );
       // Eine ausdrückliche Kündigung ist neuer als ältere Webhook-Ereignisse.
       markSubscriptionWatermark(userId, eventWatermark());
     });
+    if (changed) {
+      return {
+        ok: false as const,
+        message: "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.",
+      };
+    }
     return {
       ok: true as const,
       message: "Das Abonnement endet zum Ende des aktuellen Abrechnungszeitraums.",
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof SubscriptionStateChangedError) {
+      return {
+        ok: false as const,
+        message: "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.",
+      };
+    }
     return { ok: false as const, message: "Der Zahlungsanbieter ist derzeit nicht erreichbar." };
   }
 }
@@ -1231,6 +1600,8 @@ export async function applySubscriptionCoupon(
     };
   }
 
+  const snapshotVersion = subscription.state_version ?? 0;
+  const snapshotSubId = subscription.provider_subscription_id;
   try {
     const response = await stripeRequest(
       `/v1/subscriptions/${encodeURIComponent(subscription.provider_subscription_id)}`,
@@ -1248,9 +1619,241 @@ export async function applySubscriptionCoupon(
       };
     }
 
-    run(`UPDATE subscriptions SET coupon_id = ?, updated_at = ? WHERE user_id = ?`, couponId, nowIso(), userId);
+    const result = run(
+      `UPDATE subscriptions SET coupon_id = ?, state_version = state_version + 1, updated_at = ?
+       WHERE user_id = ? AND state_version = ? AND provider = 'stripe' AND provider_subscription_id = ?`,
+      couponId,
+      nowIso(),
+      userId,
+      snapshotVersion,
+      snapshotSubId,
+    );
+    if (Number(result.changes ?? 0) !== 1) {
+      return {
+        ok: false,
+        message: "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.",
+      };
+    }
     return { ok: true };
   } catch {
     return { ok: false, message: "Der Zahlungsanbieter ist derzeit nicht erreichbar." };
   }
+}
+
+/* ------------------------ recovery / Wiederanlauf (8.2) ----------------- */
+
+export type PaymentRecoverySummary = {
+  expiredClaimsReleased: number;
+  ambiguous: number;
+  processed: number;
+  processedDone: number;
+  processedStale: number;
+  processedAmbiguous: number;
+  failed: number;
+  mailsAttempted: number;
+  mailsDelivered: number;
+  mailsQueued: number;
+  mailsFailed: number;
+  pendingEventsRemaining: number;
+  openMailsRemaining: number;
+};
+
+/**
+ * Wiederanlauf für verwaiste Zahlungs-Claims und offene Outbox-Aufträge (R2 8.2).
+ *
+ * - Abgelaufene `processing`-Lease wird freigegeben oder nach Erreichen von
+ *   MAX_EVENT_ATTEMPTS sichtbar als `ambiguous` markiert (keine Endlosschleife).
+ * - Offene `pending`-Ereignisse werden mit gespeichertem `event_created` erneut
+ *   über applyStripeEvent verarbeitet; Fachwirkung und Outbox bleiben atomar.
+ * - Offene Zahlungs-/Systemmails werden über die exklusive Delivery-Lease
+ *   zugestellt; harte Obergrenze OUTBOX_MAX_TOTAL_ATTEMPTS.
+ *
+ * Mehrere parallele Recovery-Läufe sind zulässig: Claims und Delivery-Leases
+ * verhindern doppelte Fachwirkung und doppelte Zustellung.
+ */
+export async function runPaymentRecovery(options: {
+  now?: number;
+  ownerPrefix?: string;
+  batchLimit?: number;
+} = {}): Promise<PaymentRecoverySummary> {
+  const now = options.now ?? Date.now();
+  const nowText = new Date(now).toISOString();
+  const prefix = options.ownerPrefix ?? `recovery-${randomUUID()}`;
+  const batchLimit = Math.max(1, Math.min(options.batchLimit ?? 50, 200));
+  const summary: PaymentRecoverySummary = {
+    expiredClaimsReleased: 0,
+    ambiguous: 0,
+    processed: 0,
+    processedDone: 0,
+    processedStale: 0,
+    processedAmbiguous: 0,
+    failed: 0,
+    mailsAttempted: 0,
+    mailsDelivered: 0,
+    mailsQueued: 0,
+    mailsFailed: 0,
+    pendingEventsRemaining: 0,
+    openMailsRemaining: 0,
+  };
+
+  transaction(() => {
+    const expired = all<{
+      provider_event_id: string;
+      processing_attempts: number;
+      event_created: string | null;
+    }>(
+      `SELECT provider_event_id, processing_attempts, event_created
+       FROM subscription_events
+       WHERE processing_state = 'processing' AND processed_at IS NULL
+         AND (claim_expires_at IS NULL OR claim_expires_at <= ?)`,
+      nowText,
+    );
+    for (const row of expired) {
+      if ((row.processing_attempts ?? 0) >= MAX_EVENT_ATTEMPTS) {
+        run(
+          `UPDATE subscription_events
+           SET processing_state = 'ambiguous', reconciliation_note = 'retry_exhausted',
+               last_error = 'lease_expired_retry_exhausted', claim_owner = NULL,
+               claim_expires_at = NULL
+           WHERE provider_event_id = ? AND processing_state = 'processing' AND processed_at IS NULL`,
+          row.provider_event_id,
+        );
+        summary.ambiguous++;
+      } else if (!row.event_created) {
+        run(
+          `UPDATE subscription_events
+           SET processing_state = 'ambiguous', reconciliation_note = 'missing_event_created',
+               last_error = 'missing_event_created', claim_owner = NULL,
+               claim_expires_at = NULL
+           WHERE provider_event_id = ? AND processing_state = 'processing' AND processed_at IS NULL`,
+          row.provider_event_id,
+        );
+        summary.ambiguous++;
+      } else {
+        run(
+          `UPDATE subscription_events
+           SET processing_state = 'pending', claim_owner = NULL, claim_expires_at = NULL,
+               last_error = 'lease_expired'
+           WHERE provider_event_id = ? AND processing_state = 'processing' AND processed_at IS NULL`,
+          row.provider_event_id,
+        );
+        summary.expiredClaimsReleased++;
+      }
+    }
+
+    // Altbestand ohne gespeicherten Ereigniszeitpunkt (z. B. aus R1) kann
+    // nicht sicher geordnet werden und wird sichtbar zur Abstimmung markiert,
+    // statt mit erfundenem Zeitstempel automatisch zu laufen.
+    const missingCreated = all<{ provider_event_id: string }>(
+      `SELECT provider_event_id FROM subscription_events
+       WHERE processing_state IN ('pending', 'processing') AND processed_at IS NULL
+         AND event_created IS NULL`,
+    );
+    for (const row of missingCreated) {
+      run(
+        `UPDATE subscription_events
+         SET processing_state = 'ambiguous', reconciliation_note = COALESCE(reconciliation_note, 'missing_event_created'),
+             last_error = COALESCE(last_error, 'missing_event_created'),
+             claim_owner = NULL, claim_expires_at = NULL
+         WHERE provider_event_id = ? AND processed_at IS NULL
+           AND processing_state IN ('pending', 'processing')`,
+        row.provider_event_id,
+      );
+      summary.ambiguous++;
+    }
+  });
+
+  for (let i = 0; i < batchLimit; i++) {
+    const row = get<{
+      provider_event_id: string;
+      event_type: string;
+      payload: string;
+      event_created: string;
+    }>(
+      `SELECT provider_event_id, event_type, payload, event_created
+       FROM subscription_events
+       WHERE processing_state = 'pending' AND processed_at IS NULL
+         AND event_created IS NOT NULL
+       ORDER BY created_at ASC LIMIT 1`,
+    );
+    if (!row) break;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(row.payload) as Record<string, unknown>;
+    } catch {
+      run(
+        `UPDATE subscription_events
+         SET processing_state = 'ambiguous', reconciliation_note = 'invalid_payload',
+             last_error = 'invalid_payload' WHERE provider_event_id = ? AND processing_state = 'pending'`,
+        row.provider_event_id,
+      );
+      summary.ambiguous++;
+      continue;
+    }
+    const created = Math.floor(Date.parse(row.event_created) / 1000);
+    try {
+      const result = await applyStripeEvent(
+        {
+          id: row.provider_event_id,
+          type: row.event_type,
+          created: Number.isFinite(created) ? created : undefined,
+          data: { object: payload },
+        },
+        { now, owner: `${prefix}:${i}` },
+      );
+      summary.processed++;
+      if (result.handled && result.ignoredStale) summary.processedStale++;
+      else if (result.handled) summary.processedDone++;
+      else {
+        summary.processedAmbiguous++;
+        if (result.reason === "retry_exhausted" || result.reason === "ambiguous") summary.ambiguous++;
+      }
+    } catch {
+      summary.failed++;
+    }
+  }
+
+  for (let i = 0; i < batchLimit; i++) {
+    const row = get<{ id: string }>(
+      `SELECT id FROM outbox_emails
+       WHERE status IN ('queued', 'failed')
+         AND attempts < ?
+         AND kind IN ('subscription', 'system')
+         AND (correlation_id IS NOT NULL OR dedupe_key LIKE 'mail:%')
+         AND (delivery_expires_at IS NULL OR delivery_expires_at <= ?)
+       ORDER BY created_at ASC LIMIT 1`,
+      OUTBOX_MAX_TOTAL_ATTEMPTS,
+      nowText,
+    );
+    if (!row) break;
+    summary.mailsAttempted++;
+    try {
+      const result = await deliverOutboxMail(row.id, 1);
+      if (result.delivered) summary.mailsDelivered++;
+      else if (result.queued) summary.mailsQueued++;
+      else summary.mailsFailed++;
+    } catch {
+      summary.mailsFailed++;
+    }
+  }
+
+  // Die Summe der aktuell offenen Zeilen ist die belastbare Überwachungskennzahl.
+  summary.ambiguous = Number(
+    get<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM subscription_events WHERE processing_state = 'ambiguous' AND processed_at IS NULL`,
+    )?.count ?? 0,
+  );
+  summary.pendingEventsRemaining = Number(
+    get<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM subscription_events WHERE processing_state IN ('pending', 'processing') AND processed_at IS NULL`,
+    )?.count ?? 0,
+  );
+  summary.openMailsRemaining = Number(
+    get<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM outbox_emails
+       WHERE status IN ('queued', 'failed') AND kind IN ('subscription', 'system')
+         AND (correlation_id IS NOT NULL OR dedupe_key LIKE 'mail:%')`,
+    )?.count ?? 0,
+  );
+  return summary;
 }

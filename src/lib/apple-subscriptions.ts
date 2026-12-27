@@ -72,7 +72,7 @@ function writeSubscriptionState(params: {
   run(
     `UPDATE subscriptions SET plan = 'premium', status = ?, channel = 'apple', provider = 'apple',
        provider_customer_id = ?, provider_subscription_id = ?, current_period_end = ?,
-       cancel_at_period_end = 0, updated_at = ?
+       cancel_at_period_end = 0, state_version = state_version + 1, updated_at = ?
      WHERE user_id = ?`,
     state.status,
     tx.originalTransactionId,
@@ -166,7 +166,8 @@ export function refreshStoredAppleReceipt(userId: string, now = Date.now()): str
       row.receipt_id,
     );
     run(
-      `UPDATE subscriptions SET status = 'canceled', updated_at = ? WHERE user_id = ?`,
+      `UPDATE subscriptions SET status = 'canceled', state_version = state_version + 1,
+         updated_at = ? WHERE user_id = ?`,
       nowIso(),
       userId,
     );

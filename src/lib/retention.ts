@@ -112,7 +112,8 @@ export async function acceptRetentionOffer(
 
   run(
     `UPDATE subscriptions
-     SET retention_outcome = 'accepted', retention_decided_at = ?, coupon_id = ?, updated_at = ?
+     SET retention_outcome = 'accepted', retention_decided_at = ?, coupon_id = ?,
+         state_version = state_version + 1, updated_at = ?
      WHERE user_id = ?`,
     iso(options.now),
     offer.couponId,
@@ -148,7 +149,8 @@ export function declineRetentionOffer(
 
   run(
     `UPDATE subscriptions
-     SET retention_outcome = 'declined', retention_decided_at = ?, updated_at = ?
+     SET retention_outcome = 'declined', retention_decided_at = ?,
+         state_version = state_version + 1, updated_at = ?
      WHERE user_id = ? AND (retention_outcome IS NULL OR retention_outcome = '')`,
     iso(options.now),
     iso(options.now),

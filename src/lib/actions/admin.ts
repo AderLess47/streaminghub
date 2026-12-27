@@ -323,7 +323,8 @@ export async function setSubscriptionStatusAction(formData: FormData) {
   const periodEnd = preview.periodEnd;
 
   run(
-    `UPDATE subscriptions SET status = ?, current_period_end = ?, event_watermark = ?, updated_at = ? WHERE user_id = ?`,
+    `UPDATE subscriptions SET status = ?, current_period_end = ?, event_watermark = ?,
+       state_version = state_version + 1, updated_at = ? WHERE user_id = ?`,
     status,
     periodEnd,
     eventWatermark(now),

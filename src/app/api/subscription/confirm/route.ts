@@ -44,7 +44,7 @@ export async function POST(request: Request) {
           ? "not_found"
           : result.code === "forbidden"
             ? "forbidden"
-            : result.code === "not_complete"
+            : result.code === "not_complete" || result.code === "stale"
               ? "conflict"
               : "server_error";
     return apiError(code, result.message);

@@ -145,6 +145,10 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   -- Jüngster angewendeter Zahlungs-/Abo-Ereigniszeitpunkt (ISO, Sekunden);
   -- ältere Ereignisse dürfen den Zustand nicht mehr zurücksetzen.
   event_watermark TEXT,
+  -- Fachliche Revision des Abonnements (WP-01 R2): steigt bei jeder Änderung
+  -- an Status, Anbieter, Identität, Laufzeit, Kündigung oder Wasserzeichen.
+  -- Lang laufende externe Abfragen prüfen diesen Stand atomar vor dem Schreiben.
+  state_version INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -163,8 +167,39 @@ CREATE TABLE IF NOT EXISTS subscription_events (
   processing_state TEXT NOT NULL DEFAULT 'legacy',
   claim_owner TEXT,
   claim_expires_at TEXT,
+  -- Ereigniszeitpunkt aus Stripe.created (ISO); für Wiederanlauf ohne Webhook-Body.
+  event_created TEXT,
+  -- Anzahl der Übernahmeversuche; begrenzt automatische Wiederholungen.
+  processing_attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  -- Grund der Klassifikation/Abstimmung (z. B. legacy_without_attribution).
+  reconciliation_note TEXT,
+  -- Ursprünglicher processed_at-Wert vor einer R2-Reklassifikation.
+  legacy_processed_at TEXT,
   created_at TEXT NOT NULL
 );
+
+-- Belege zur Rechnungsidentität (WP-01 R2): Ein bezahlter Rechnungsvorgang
+-- darf nicht durch einen verspäteten Fehlversuch derselben Rechnung mit
+-- gleichem oder älterem Zeitstempel zurückgesetzt werden. Unterschiedliche
+-- Rechnungen bleiben unabhängig.
+CREATE TABLE IF NOT EXISTS subscription_invoice_states (
+  provider TEXT NOT NULL,
+  invoice_id TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  subscription_id TEXT,
+  paid_event_id TEXT,
+  paid_created TEXT,
+  paid_at TEXT,
+  failed_event_id TEXT,
+  failed_created TEXT,
+  failed_attempt INTEGER,
+  state TEXT NOT NULL DEFAULT 'open', -- open | paid | failed | conflict
+  reconciliation_note TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, invoice_id)
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_states_user ON subscription_invoice_states(user_id);
 
 CREATE TABLE IF NOT EXISTS support_tickets (
   id TEXT PRIMARY KEY,
@@ -248,7 +283,7 @@ CREATE TABLE IF NOT EXISTS outbox_emails (
   subject TEXT NOT NULL,
   body_text TEXT NOT NULL,
   kind TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'queued',  -- queued | sent | failed
+  status TEXT NOT NULL DEFAULT 'queued',  -- queued | sent | failed | suppressed | canceled
   provider_id TEXT,
   provider_status TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -258,7 +293,10 @@ CREATE TABLE IF NOT EXISTS outbox_emails (
   sent_at TEXT,
   -- Idempotenter Auftragsschlüssel (z. B. Mailmarker) und Bezug zum Ereignis.
   dedupe_key TEXT,
-  correlation_id TEXT
+  correlation_id TEXT,
+  -- Kurzzeitige Zustell-Lease gegen parallele Doppelzustellung (WP-01 R2).
+  delivery_owner TEXT,
+  delivery_expires_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS email_suppressions (

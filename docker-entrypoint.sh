@@ -33,6 +33,22 @@ retention_interval="${RETENTION_INTERVAL_SECONDS:-86400}"
   done
 ) &
 
+# Zahlungs-Wiederanlauf (verwaiste Claims, offene Ereignisse/Mails). Nur aktiv,
+# wenn ein Job-Token gesetzt ist; der Server-Endpunkt bleibt intern/authorisiert.
+if [ -n "${TRIAL_JOB_TOKEN:-}" ]; then
+  recovery_initial_delay="${PAYMENT_RECOVERY_INITIAL_DELAY_SECONDS:-20}"
+  recovery_interval="${PAYMENT_RECOVERY_INTERVAL_SECONDS:-60}"
+  (
+    sleep "$recovery_initial_delay"
+    while true; do
+      if ! INTERNAL_APP_URL="http://127.0.0.1:${UPSTREAM_PORT:-${PORT:-3000}}" node /app/scripts/payment-recovery.mjs; then
+        echo "[payment-recovery] run failed; next attempt in ${recovery_interval}s" >&2
+      fi
+      sleep "$recovery_interval"
+    done
+  ) &
+fi
+
 if [ "${ENABLE_PUBLIC_HTML_CACHE:-0}" = "1" ]; then
   # Keep the Next server private to the container and put the anonymous-only
   # public HTML cache on the public port. Session requests bypass the cache.

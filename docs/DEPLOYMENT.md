@@ -582,18 +582,25 @@ Die Datenbank bleibt beim reinen Image-Rollback unverändert; additive Spalten
 stören die alte Version nicht. Nur wenn eine Migration Daten umgeschrieben
 hätte, wäre ein Backup-Restore nötig.
 
-**Rückfall über die WP-01-Zahlungsmigration (`wp01_payment_events_v1`):** Die
-Migration ergänzt `subscription_events.processing_state`, `claim_owner`,
-`claim_expires_at` sowie die Outbox-Spalten additiv und markiert migrierte
-Altzeilen als `legacy` (bzw. `done`/`ambiguous` bei teilweise migrierten
-Ständen). Der frühere `main`-Code (`0dda972`) kann das migrierte Schema lesen
-und schreibt neue Ereignisse wieder mit dem Default `legacy`. Für einen
-Rückfall müssen jedoch zuerst alle neuen Zahlungsprozesse gestoppt sein
-(Schreibpause), damit kein `processing`-Claim und kein laufender Outbox-Auftrag
-zurückbleibt; mehrdeutige Ereignisse (`ambiguous`) sind vorher fachlich
+**Rückfall über die WP-01-Zahlungsmigration (`wp01_payment_events_v1` + `v2`):**
+Die Migration ergänzt `subscription_events.processing_state`, `claim_owner`,
+`claim_expires_at`, `event_created`, `processing_attempts`, `last_error`,
+`reconciliation_note`, `legacy_processed_at`, `subscriptions.state_version`,
+`subscription_invoice_states` sowie die Outbox-Spalten additiv. Abschluss eines
+Altvorgangs ist ausschließlich die vom Altcode zuletzt gesetzte
+Benutzerzuordnung (`user_id IS NOT NULL`), nicht die Ereignis-ID und nicht ein
+automatisch gesetztes `processed_at`. R1-Zeilen mit `legacy` und `user_id NULL`
+werden zu `ambiguous` (altes `processed_at` bleibt in `legacy_processed_at`
+erhalten), offene R1-Vorgänge ohne `event_created` werden bei Recovery sichtbar
+als `ambiguous` markiert. Der frühere `main`-Code (`0dda972`) kann das migrierte
+Schema lesen und schreibt neue Ereignisse wieder mit dem Default `legacy`;
+beim nächsten R2-Start werden Altcode-Zeilen ohne Zuordnung erneut als
+`ambiguous` sichtbar. Für einen Rückfall müssen alle neuen Zahlungsprozesse
+gestoppt sein (Schreibpause), damit kein `processing`-Claim und kein laufender
+Outbox-Auftrag zurückbleibt; mehrdeutige Ereignisse sind vorher fachlich
 abzustimmen. Eine pauschale erneute Zustellung offener Ereignisse unter
-Altcode ist keine Abhilfe. Verbindliche Schritte und Abnahmekriterien stehen im
-Übergabedokument `WP01_R1_MIGRATION_ROLLBACK.md`.
+Altcode ist keine Abhilfe. Verbindliche Schritte und Abnahmekriterien stehen in
+`WP01_R2_MIGRATION_ROLLBACK.md`.
 
 ### 12.6 Was der Deploy nicht erledigt
 
@@ -676,5 +683,25 @@ Apple-/Amazon-Store-Abos, weil `subscriptions.status` und
 `current_period_end` kanalübergreifend dieselbe Laufzeit-Wahrheit sind. Eine
 gültige Periode bleibt erhalten. Bestätigungsdialog und Erfolgsmeldung nennen
 die konkrete Wirkung (Gewährung mit Datum oder Erhalt der Periode); die
-Änderung setzt `event_watermark` und wird im Audit-Protokoll mit Kanal,
-Anbieter, `grantDays` und `grantedUntil` erfasst.
+Änderung setzt `event_watermark`, erhöht `state_version` und wird im
+Audit-Protokoll mit Kanal, Anbieter, `grantDays` und `grantedUntil` erfasst.
+**Offene fachliche Entscheidung (R2 8.3):** Die Rollenmatrix bestätigt das
+setzen des Status, nicht ausdrücklich eine kostenlose 30-Tage-Laufzeit für
+Store-Abos. Diese Unterscheidung ist hier dokumentiert; eine ausdrückliche
+fachliche Freigabe steht aus. Spätere Provider-Syncs können den manuellen
+Status wieder überschreiben; die 30-Tage-Regel ist kanalunabhängig und wurde
+gegenüber R1 für unlesbare Perioden nicht weiter ausgedehnt.
+
+**Zahlungs-Wiederanlauf (`POST /api/internal/payment-recovery`):** Der
+Container-Entrypoint startet bei gesetztem `TRIAL_JOB_TOKEN` alle 60 s einen
+Hintergrundlauf (`PAYMENT_RECOVERY_INITIAL_DELAY_SECONDS`,
+`PAYMENT_RECOVERY_INTERVAL_SECONDS`), der `scripts/payment-recovery.mjs`
+containerintern gegen `/api/internal/payment-recovery` ruft. Manuell:
+`APP_URL=… TRIAL_JOB_TOKEN=… npm run payments:recover` (optional
+`INTERNAL_APP_URL`). Der Lauf gibt verwaiste Claims nach Lease-Ablauf frei,
+verarbeitet offene `pending`-Ereignisse mit gespeichertem `event_created` und
+stellt offene Zahlungs-/Systemmails über eine exklusive Delivery-Lease zu.
+Automatische Versuche sind begrenzt (`processing_attempts` max. 5,
+`outbox_emails.attempts` max. 6); danach bleibt der Zustand sichtbar
+`ambiguous`/`failed`. Keine unbegrenzte Wiederholung, keine doppelte
+Fachwirkung durch Claims und atomare Transaktionen.

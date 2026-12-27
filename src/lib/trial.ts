@@ -148,7 +148,8 @@ export async function startTrial(input: TrialStartInput): Promise<TrialStartOutc
 
   run(
     `UPDATE subscriptions
-     SET trial_started_at = ?, trial_ends_at = ?, trial_used_at = ?, trial_source = ?, updated_at = ?
+     SET trial_started_at = ?, trial_ends_at = ?, trial_used_at = ?, trial_source = ?,
+         state_version = state_version + 1, updated_at = ?
      WHERE user_id = ?`,
     startedAt,
     endsAt,

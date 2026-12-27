@@ -5,7 +5,7 @@
  * synthetischen temporären SQLite-Datenbanken.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -72,7 +72,38 @@ try {
   runCase(migrationBundle, oldDb, "repeated");
   runCase(migrationBundle, path.join(workDir, "partial.db"), "partial-schema");
   runCase(migrationBundle, path.join(workDir, "fresh.db"), "fresh");
-  runCase(migrationBundle, path.join(workDir, "rollback.db"), "rollback");
+  const rollbackDb = path.join(workDir, "rollback.db");
+  runCase(migrationBundle, rollbackDb, "rollback");
+  runCase(migrationBundle, rollbackDb, "rollback-reopen");
+  runCase(migrationBundle, path.join(workDir, "r1.db"), "r1-migration");
+  runCase(migrationBundle, path.join(workDir, "old-success.db"), "old-code-success");
+  runCase(migrationBundle, path.join(workDir, "old-abort-insert.db"), "old-code-abort-insert");
+  runCase(migrationBundle, path.join(workDir, "old-abort-effect.db"), "old-code-abort-effect");
+  runCase(migrationBundle, path.join(workDir, "old-mail-effect.db"), "old-code-mail-effect");
+
+  // Echter Mehrprozess-Erststart auf gemeinsamer synthetischer SQLite-Datei.
+  const concurrentDb = path.join(workDir, "concurrent.db");
+  const child = () =>
+    new Promise((resolveChild) => {
+      const proc = spawn(process.execPath, [migrationBundle], {
+        cwd: repoRoot,
+        stdio: "inherit",
+        env: {
+          ...process.env,
+          DATABASE_PATH: concurrentDb,
+          NODE_ENV: "test",
+          WP01_MIGRATION_CASE: "concurrent-start",
+        },
+      });
+      proc.on("exit", (code) => resolveChild(code ?? 1));
+    });
+  const [codeA, codeB] = await Promise.all([child(), child()]);
+  if (codeA !== 0 || codeB !== 0) {
+    console.error(`Mehrprozess-Erststart fehlgeschlagen: A=${codeA} B=${codeB}`);
+    process.exitCode = 1;
+  } else {
+    console.log("  \u2713 Migration/Fallback: concurrent-start (2 Prozesse)");
+  }
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }

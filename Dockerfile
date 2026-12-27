@@ -41,6 +41,7 @@ COPY --from=builder --chown=nextjs:nodejs /app/scripts/staging-canary-assert.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/staging-canary-db-sweep.mjs ./scripts/staging-canary-db-sweep.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/public-html-cache-proxy.mjs ./scripts/public-html-cache-proxy.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/device-notice-smoke.mjs ./scripts/device-notice-smoke.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/payment-recovery.mjs ./scripts/payment-recovery.mjs
 COPY --chown=nextjs:nodejs docker-entrypoint.sh ./docker-entrypoint.sh
 RUN chmod +x ./docker-entrypoint.sh
 USER nextjs
