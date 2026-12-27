@@ -41,7 +41,7 @@ function seedUser(id: string, customerId: string | null = null) {
       `sub-${id}`,
       id,
       customerId,
-      `stripe-${id}`,
+      `sub_${id.replace(/-/g, "_")}`,
       new Date(now + 30 * DAY).toISOString(),
       nowIso(),
       nowIso(),

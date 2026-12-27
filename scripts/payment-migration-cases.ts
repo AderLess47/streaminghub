@@ -22,6 +22,17 @@ function createOldSchema() {
       payload TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE outbox_emails (
+      id TEXT PRIMARY KEY,
+      to_email TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      body_text TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued',
+      error TEXT,
+      created_at TEXT NOT NULL,
+      sent_at TEXT
+    );
   `);
   const insert = db.prepare(
     `INSERT INTO subscription_events (id, user_id, provider, event_type, provider_event_id, payload, created_at)
@@ -253,12 +264,13 @@ if (mode === "old-schema") {
   assert.equal((replay as { reason?: string }).reason, "ambiguous");
   assert.equal(get<{ status: string }>(`SELECT status FROM subscriptions WHERE user_id = 'old-user'`)!.status, "active");
   const cols = all<{ name: string }>(`PRAGMA table_info(subscription_events)`).map((r) => r.name);
-  for (const name of ["processed_at", "processing_state", "claim_owner", "claim_expires_at"]) {
+  for (const name of ["processed_at", "processing_state", "claim_owner", "claim_expires_at", "next_attempt_at"]) {
     assert.ok(cols.includes(name), `Spalte ${name} muss existieren`);
   }
   const outboxCols = all<{ name: string }>(`PRAGMA table_info(outbox_emails)`).map((r) => r.name);
   assert.ok(outboxCols.includes("dedupe_key"));
   assert.ok(outboxCols.includes("correlation_id"));
+  assert.ok(outboxCols.includes("next_attempt_at"));
   const indexes = all<{ name: string }>(`PRAGMA index_list(outbox_emails)`).map((r) => r.name);
   assert.ok(indexes.includes("idx_outbox_dedupe"));
   integrity();

@@ -16,11 +16,18 @@ process.env.STRIPE_PRICE_ID = "price_test_local_r2";
 process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_local_r2";
 
 const { all, get, nowIso, run, transaction } = await import("@/lib/db");
-const { applyStripeEvent, cancelSubscription, queueStoreSubscriptionEndedTx, reconcileCheckoutSession } =
-  await import("@/lib/payments");
+const {
+  applyStripeEvent,
+  cancelSubscription,
+  queueStoreSubscriptionEndedTx,
+  reconcileCheckoutSession,
+  runPaymentRecovery,
+} = await import("@/lib/payments");
 const { enqueueMailSync } = await import("@/lib/mail");
 const paymentsModule = await import("@/lib/payments");
 const mailModule = await import("@/lib/mail");
+const { env } = await import("@/lib/env");
+const { hasPremiumAccess } = await import("@/lib/entitlements");
 const { applyCanceledReceipt, applyVerifiedReceipt } = await import("@/lib/amazon-subscriptions");
 const { receiptState } = await import("@/lib/amazon-iap");
 
@@ -1052,6 +1059,698 @@ await check("8.2/Outbox: abgelaufene Delivery-Lease wird übernommen, keine unbe
     | undefined;
   assert.equal(cancel!("mail:payment-failed:outbox-lease:in_x:1", "superseded test"), 1);
   assert.equal(get<{ status: string }>(`SELECT status FROM outbox_emails WHERE id = ?`, queued.id)!.status, "canceled");
+});
+
+/* --------------------- R3: R2-01 bis R2-04 Regressionen ------------------ */
+
+async function withEmailKey(body: () => Promise<void>) {
+  const email = (env as unknown as { email: { apiKey: string } }).email;
+  const original = email.apiKey;
+  email.apiKey = "re_test_local_r3";
+  try {
+    await body();
+  } finally {
+    email.apiKey = original;
+  }
+}
+
+await check("R2-01: verspätete 503 nach Stornierung bleibt canceled, keine zweite Zustellung", async () => {
+  seedUser("r2-01-late503");
+  await withEmailKey(async () => {
+    const created = 1_800_200_000;
+    let requests = 0;
+    let release!: (response: Response) => void;
+    const gate = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    await withFetch(
+      async () => {
+        requests++;
+        if (requests === 1) {
+          startedResolve();
+          return gate;
+        }
+        return jsonResponse({ id: "resend_should_not_happen" });
+      },
+      async () => {
+        const pending = applyStripeEvent(
+          invoiceEvent("evt_r2_01_fail", "invoice.payment_failed", "r2-01-late503", "in_r2_01", created, 1),
+        );
+        await started;
+        const paid = await applyStripeEvent(
+          invoiceEvent("evt_r2_01_paid", "invoice.paid", "r2-01-late503", "in_r2_01", created),
+        );
+        assert.equal(paid.duplicate, false);
+        let row = get<{ status: string; attempts: number }>(
+          `SELECT status, attempts FROM outbox_emails ORDER BY created_at, id LIMIT 1`,
+        )!;
+        assert.equal(row.status, "canceled");
+        assert.equal(row.attempts, 1);
+        release(jsonResponse({ message: "temporär" }, 503));
+        await pending;
+        row = get<{ status: string; attempts: number }>(
+          `SELECT status, attempts FROM outbox_emails ORDER BY created_at, id LIMIT 1`,
+        )!;
+        assert.equal(row.status, "canceled", "späte 503 darf stornierten Auftrag nicht auf failed setzen");
+        assert.equal(row.attempts, 1);
+        assert.equal(requests, 1);
+      },
+    );
+    const summary = await runPaymentRecovery({ batchLimit: 10 });
+    assert.equal(requests, 1, "Recovery darf stornierten Auftrag nicht erneut senden");
+    assert.equal(summary.mailsAttempted, 0);
+    const row = get<{ status: string; attempts: number }>(
+      `SELECT status, attempts FROM outbox_emails ORDER BY created_at, id LIMIT 1`,
+    )!;
+    assert.equal(row.status, "canceled");
+    assert.equal(row.attempts, 1);
+  });
+});
+
+await check("R2-01: verspäteter Erfolg überschreibt eine Stornierung nicht", async () => {
+  seedUser("r2-01-late200");
+  await withEmailKey(async () => {
+    const created = 1_800_200_100;
+    let requests = 0;
+    let release!: (response: Response) => void;
+    const gate = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    await withFetch(
+      async () => {
+        requests++;
+        startedResolve();
+        return gate;
+      },
+      async () => {
+        const pending = applyStripeEvent(
+          invoiceEvent("evt_r2_01_ok_fail", "invoice.payment_failed", "r2-01-late200", "in_r2_01_ok", created, 1),
+        );
+        await started;
+        await applyStripeEvent(
+          invoiceEvent("evt_r2_01_ok_paid", "invoice.paid", "r2-01-late200", "in_r2_01_ok", created),
+        );
+        release(jsonResponse({ id: "resend_late_success" }));
+        await pending;
+      },
+    );
+    assert.equal(requests, 1);
+    const row = get<{ status: string; attempts: number; provider_id: string | null; sent_at: string | null }>(
+      `SELECT status, attempts, provider_id, sent_at FROM outbox_emails ORDER BY created_at, id LIMIT 1`,
+    )!;
+    assert.equal(row.status, "canceled", "verspäteter Erfolg darf Stornierung nicht auf sent setzen");
+    assert.equal(row.attempts, 1);
+    assert.equal(row.provider_id, null);
+    assert.equal(row.sent_at, null);
+    const summary = await runPaymentRecovery({ batchLimit: 10 });
+    assert.equal(requests, 1);
+    assert.equal(summary.mailsAttempted, 0);
+  });
+});
+
+await check("R2-01: alter Besitzer überschreibt nach Besitzerwechsel keine Lease oder Zustand", async () => {
+  seedUser("r2-01-owner");
+  await withEmailKey(async () => {
+    const created = 1_800_200_200;
+    let requests = 0;
+    let release!: (response: Response) => void;
+    const gate = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    let mailId = "";
+    const expires = new Date(Date.now() + 120_000).toISOString();
+    await withFetch(
+      async () => {
+        requests++;
+        startedResolve();
+        return gate;
+      },
+      async () => {
+        const pending = applyStripeEvent(
+          invoiceEvent("evt_r2_01_owner_fail", "invoice.payment_failed", "r2-01-owner", "in_r2_01_owner", created, 1),
+        );
+        await started;
+        mailId = get<{ id: string }>(`SELECT id FROM outbox_emails ORDER BY created_at, id LIMIT 1`)!.id;
+        run(
+          `UPDATE outbox_emails SET delivery_owner = 'new-owner', delivery_expires_at = ?, status = 'queued'
+           WHERE id = ?`,
+          expires,
+          mailId,
+        );
+        release(jsonResponse({ message: "temporär" }, 503));
+        await pending;
+      },
+    );
+    assert.equal(requests, 1);
+    const row = get<{ status: string; attempts: number; delivery_owner: string | null; delivery_expires_at: string | null }>(
+      `SELECT status, attempts, delivery_owner, delivery_expires_at FROM outbox_emails WHERE id = ?`,
+      mailId,
+    )!;
+    assert.equal(row.status, "queued", "Status des neuen Besitzers bleibt erhalten");
+    assert.equal(row.attempts, 1, "alter Besitzer erhöht keine Versuche mehr");
+    assert.equal(row.delivery_owner, "new-owner");
+    assert.equal(row.delivery_expires_at, expires);
+    const summary = await runPaymentRecovery({ batchLimit: 10 });
+    assert.equal(summary.mailsAttempted, 0, "aktive neue Lease wird nicht übernommen");
+    assert.equal(
+      get<{ delivery_owner: string | null }>(`SELECT delivery_owner FROM outbox_emails WHERE id = ?`, mailId)!
+        .delivery_owner,
+      "new-owner",
+    );
+  });
+});
+
+await check("R2-02: alte bezahlte und fehlgeschlagene Rechnungen ändern neues Abo nicht und mailen nicht", async () => {
+  seedUser("r2-02-old");
+  const created = 1_800_300_000;
+  await applyStripeEvent({
+    id: "evt_r2_02_new",
+    type: "customer.subscription.created",
+    created,
+    data: {
+      object: {
+        id: "sub_new",
+        customer: "cus_new",
+        status: "active",
+        current_period_end: 1_900_000_000,
+        metadata: { userId: "r2-02-old" },
+      },
+    },
+  });
+  const failed = await applyStripeEvent({
+    id: "evt_r2_02_fail_old",
+    type: "invoice.payment_failed",
+    created: created + 1,
+    data: {
+      object: {
+        id: "in_old_fail",
+        subscription: "sub_old",
+        customer: "cus_old",
+        attempt_count: 1,
+        metadata: { userId: "r2-02-old" },
+      },
+    },
+  });
+  assert.equal(failed.handled, false);
+  let sub = get<{ status: string; provider_subscription_id: string; provider: string }>(
+    `SELECT status, provider_subscription_id, provider FROM subscriptions WHERE user_id = 'r2-02-old'`,
+  )!;
+  assert.equal(sub.status, "active", "Fehlversuch eines alten Abos darf neues Abo nicht auf past_due setzen");
+  assert.equal(sub.provider_subscription_id, "sub_new");
+  assert.equal(sub.provider, "stripe");
+  assert.equal(outboxCount(), 0, "alte Rechnung darf keine Zahlungsfehlermail auslösen");
+  assert.equal(eventRow("evt_r2_02_fail_old")!.processing_state, "ambiguous");
+
+  const paid = await applyStripeEvent({
+    id: "evt_r2_02_paid_old",
+    type: "invoice.paid",
+    created: created + 2,
+    data: {
+      object: {
+        id: "in_old_paid",
+        subscription: "sub_old",
+        customer: "cus_old",
+        metadata: { userId: "r2-02-old" },
+        lines: { data: [{ period: { end: 1_900_000_000 } }] },
+      },
+    },
+  });
+  assert.equal(paid.handled, false);
+  sub = get<{ status: string; provider_subscription_id: string; provider: string }>(
+    `SELECT status, provider_subscription_id, provider FROM subscriptions WHERE user_id = 'r2-02-old'`,
+  )!;
+  assert.equal(sub.status, "active");
+  assert.equal(sub.provider_subscription_id, "sub_new", "alte bezahlte Rechnung darf Abo-ID nicht umschreiben");
+  assert.equal(sub.provider, "stripe");
+  assert.equal(outboxCount(), 0);
+  assert.equal(eventRow("evt_r2_02_paid_old")!.processing_state, "ambiguous");
+});
+
+await check("R2-02: Store-Anbieteridentität wird nicht von Stripe überschrieben", async () => {
+  const created = 1_800_300_100;
+  for (const [provider, subId] of [
+    ["apple", "apple_tx_1"],
+    ["amazon", "amazon_tx_1"],
+  ] as const) {
+    const userId = `r2-02-provider-${provider}`;
+    seedUser(userId);
+    const at = nowIso();
+    run(
+      `INSERT INTO subscriptions
+         (id, user_id, plan, status, channel, provider, provider_customer_id, provider_subscription_id,
+          current_period_end, updated_at, created_at)
+       VALUES (?, ?, 'premium', 'active', ?, ?, ?, ?, ?, ?, ?)`,
+      `sub-${userId}`,
+      userId,
+      provider,
+      provider,
+      provider,
+      subId,
+      new Date(1_900_000_000_000).toISOString(),
+      at,
+      at,
+    );
+    const outcome = await applyStripeEvent({
+      id: `evt_r2_02_provider_${provider}`,
+      type: "customer.subscription.created",
+      created,
+      data: {
+        object: {
+          id: `sub_stripe_${provider}`,
+          customer: `cus_stripe_${provider}`,
+          status: "active",
+          current_period_end: 1_900_000_000,
+          metadata: { userId },
+        },
+      },
+    });
+    assert.equal(outcome.handled, false);
+    const row = get<{ provider: string; channel: string; status: string; provider_subscription_id: string }>(
+      `SELECT provider, channel, status, provider_subscription_id FROM subscriptions WHERE user_id = ?`,
+      userId,
+    )!;
+    assert.equal(row.provider, provider, "Anbieter bleibt erhalten");
+    assert.equal(row.channel, provider);
+    assert.equal(row.status, "active");
+    assert.equal(row.provider_subscription_id, subId);
+    assert.equal(eventRow(`evt_r2_02_provider_${provider}`)!.processing_state, "ambiguous");
+  }
+});
+
+await check("R2-02: legitimer Wechsel auf neue Abo-ID bleibt zulässig", async () => {
+  seedUser("r2-02-switch");
+  const created = 1_800_300_200;
+  await applyStripeEvent({
+    id: "evt_r2_02_switch_old",
+    type: "customer.subscription.created",
+    created,
+    data: {
+      object: {
+        id: "sub_switch_old",
+        customer: "cus_switch",
+        status: "active",
+        current_period_end: 1_900_000_000,
+        metadata: { userId: "r2-02-switch" },
+      },
+    },
+  });
+  await applyStripeEvent({
+    id: "evt_r2_02_switch_deleted",
+    type: "customer.subscription.deleted",
+    created: created + 1,
+    data: {
+      object: {
+        id: "sub_switch_old",
+        customer: "cus_switch",
+        status: "canceled",
+        metadata: { userId: "r2-02-switch" },
+      },
+    },
+  });
+  const switched = await applyStripeEvent({
+    id: "evt_r2_02_switch_new",
+    type: "customer.subscription.created",
+    created: created + 2,
+    data: {
+      object: {
+        id: "sub_switch_new",
+        customer: "cus_switch",
+        status: "active",
+        current_period_end: 1_900_000_000,
+        metadata: { userId: "r2-02-switch" },
+      },
+    },
+  });
+  assert.equal(switched.handled, true);
+  let sub = get<{ status: string; provider_subscription_id: string }>(
+    `SELECT status, provider_subscription_id FROM subscriptions WHERE user_id = 'r2-02-switch'`,
+  )!;
+  assert.equal(sub.status, "active");
+  assert.equal(sub.provider_subscription_id, "sub_switch_new");
+  const failed = await applyStripeEvent({
+    id: "evt_r2_02_switch_new_fail",
+    type: "invoice.payment_failed",
+    created: created + 3,
+    data: {
+      object: {
+        id: "in_switch_new",
+        subscription: "sub_switch_new",
+        customer: "cus_switch",
+        attempt_count: 1,
+        metadata: { userId: "r2-02-switch" },
+      },
+    },
+  });
+  assert.equal(failed.handled, true);
+  sub = get<{ status: string; provider_subscription_id: string }>(
+    `SELECT status, provider_subscription_id FROM subscriptions WHERE user_id = 'r2-02-switch'`,
+  )!;
+  assert.equal(sub.status, "past_due");
+  assert.equal(sub.provider_subscription_id, "sub_switch_new");
+  assert.equal(outboxCount(), 1, "Fehlermail des aktuellen neuen Abos bleibt zulässig");
+});
+
+await check("R2-03: verspätete Erstellung derselben Abo-ID hebt Kündigung nicht auf", async () => {
+  seedUser("r2-03-same-second");
+  const created = 1_800_400_000;
+  await applyStripeEvent({
+    id: "evt_r2_03_delete_first",
+    type: "customer.subscription.deleted",
+    created,
+    data: {
+      object: {
+        id: "sub_terminal",
+        customer: "cus_terminal",
+        status: "canceled",
+        metadata: { userId: "r2-03-same-second" },
+      },
+    },
+  });
+  assert.equal(
+    get<{ status: string }>(`SELECT status FROM subscriptions WHERE user_id = 'r2-03-same-second'`)!.status,
+    "canceled",
+  );
+  await applyStripeEvent({
+    id: "evt_r2_03_late_created",
+    type: "customer.subscription.created",
+    created,
+    data: {
+      object: {
+        id: "sub_terminal",
+        customer: "cus_terminal",
+        status: "active",
+        current_period_end: 1_900_000_000,
+        metadata: { userId: "r2-03-same-second" },
+      },
+    },
+  });
+  const row = get<{ status: string; provider_subscription_id: string }>(
+    `SELECT status, provider_subscription_id FROM subscriptions WHERE user_id = 'r2-03-same-second'`,
+  )!;
+  assert.equal(row.status, "canceled", "Endzustand derselben Abo-ID bleibt geschützt");
+  assert.equal(row.provider_subscription_id, "sub_terminal");
+  assert.equal(hasPremiumAccess("r2-03-same-second"), false, "keine tatsächlichen Premiumrechte");
+  assert.equal(outboxCount(), 0);
+});
+
+await check("R2-03: auch spätere Erstellung derselben Abo-ID bleibt Konflikt", async () => {
+  seedUser("r2-03-later-same");
+  const created = 1_800_400_100;
+  await applyStripeEvent({
+    id: "evt_r2_03_later_delete",
+    type: "customer.subscription.deleted",
+    created,
+    data: {
+      object: {
+        id: "sub_terminal_later",
+        customer: "cus_terminal_later",
+        status: "canceled",
+        metadata: { userId: "r2-03-later-same" },
+      },
+    },
+  });
+  const late = await applyStripeEvent({
+    id: "evt_r2_03_later_created",
+    type: "customer.subscription.created",
+    created: created + 30,
+    data: {
+      object: {
+        id: "sub_terminal_later",
+        customer: "cus_terminal_later",
+        status: "active",
+        current_period_end: 1_900_000_000,
+        metadata: { userId: "r2-03-later-same" },
+      },
+    },
+  });
+  assert.equal(late.handled, false);
+  assert.equal(
+    get<{ status: string }>(`SELECT status FROM subscriptions WHERE user_id = 'r2-03-later-same'`)!.status,
+    "canceled",
+  );
+  assert.equal(hasPremiumAccess("r2-03-later-same"), false);
+  assert.equal(eventRow("evt_r2_03_later_created")!.processing_state, "ambiguous");
+});
+
+await check("R2-03: Erstellung vor Löschung endet canceled; neue Abo-ID wird aktiv", async () => {
+  seedUser("r2-03-reverse");
+  const created = 1_800_400_200;
+  await applyStripeEvent({
+    id: "evt_r2_03_reverse_created",
+    type: "customer.subscription.created",
+    created,
+    data: {
+      object: {
+        id: "sub_reverse",
+        customer: "cus_reverse",
+        status: "active",
+        current_period_end: 1_900_000_000,
+        metadata: { userId: "r2-03-reverse" },
+      },
+    },
+  });
+  await applyStripeEvent({
+    id: "evt_r2_03_reverse_deleted",
+    type: "customer.subscription.deleted",
+    created,
+    data: {
+      object: {
+        id: "sub_reverse",
+        customer: "cus_reverse",
+        status: "canceled",
+        metadata: { userId: "r2-03-reverse" },
+      },
+    },
+  });
+  assert.equal(
+    get<{ status: string }>(`SELECT status FROM subscriptions WHERE user_id = 'r2-03-reverse'`)!.status,
+    "canceled",
+  );
+  assert.equal(hasPremiumAccess("r2-03-reverse"), false);
+
+  seedUser("r2-03-new-id");
+  await applyStripeEvent({
+    id: "evt_r2_03_newid_deleted",
+    type: "customer.subscription.deleted",
+    created,
+    data: {
+      object: {
+        id: "sub_newid_old",
+        customer: "cus_newid",
+        status: "canceled",
+        metadata: { userId: "r2-03-new-id" },
+      },
+    },
+  });
+  const newSub = await applyStripeEvent({
+    id: "evt_r2_03_newid_created",
+    type: "customer.subscription.created",
+    created,
+    data: {
+      object: {
+        id: "sub_newid_fresh",
+        customer: "cus_newid",
+        status: "active",
+        current_period_end: 1_900_000_000,
+        metadata: { userId: "r2-03-new-id" },
+      },
+    },
+  });
+  assert.equal(newSub.handled, true);
+  const row = get<{ status: string; provider_subscription_id: string }>(
+    `SELECT status, provider_subscription_id FROM subscriptions WHERE user_id = 'r2-03-new-id'`,
+  )!;
+  assert.equal(row.status, "active");
+  assert.equal(row.provider_subscription_id, "sub_newid_fresh");
+  assert.equal(hasPremiumAccess("r2-03-new-id"), true);
+});
+
+await check("R2-04: ein Recovery-Lauf verarbeitet dieselbe Ereignis-ID höchstens einmal und staffelt", async () => {
+  seedUser("r2-04-retry-user");
+  const baseSec = 1_800_500_000;
+  const baseMs = baseSec * 1000;
+  await applyStripeEvent(
+    {
+      id: "r2-04-unmapped",
+      type: "invoice.paid",
+      created: baseSec,
+      data: { object: { id: "in_r2_04", customer: "cus_unmapped_r2_04" } },
+    },
+    { now: baseMs },
+  );
+  let row = get<{
+    processing_state: string;
+    processing_attempts: number;
+    processed_at: string | null;
+  }>(
+    `SELECT processing_state, processing_attempts, processed_at FROM subscription_events
+     WHERE provider_event_id = 'r2-04-unmapped'`,
+  )!;
+  assert.equal(row.processing_state, "pending");
+  assert.equal(row.processing_attempts, 1);
+
+  const first = await runPaymentRecovery({ now: baseMs + 60_000, batchLimit: 10 });
+  assert.equal(first.processed, 1, "ein Lauf darf dieselbe ID nur einmal verarbeiten");
+  row = get<{
+    processing_state: string;
+    processing_attempts: number;
+    processed_at: string | null;
+  }>(
+    `SELECT processing_state, processing_attempts, processed_at FROM subscription_events
+     WHERE provider_event_id = 'r2-04-unmapped'`,
+  )!;
+  assert.equal(row.processing_state, "pending");
+  assert.equal(row.processing_attempts, 2);
+  assert.equal(row.processed_at, null);
+  const retryAt = get<{ next_attempt_at: string | null }>(
+    `SELECT next_attempt_at FROM subscription_events WHERE provider_event_id = 'r2-04-unmapped'`,
+  )!.next_attempt_at;
+  assert.ok(retryAt && retryAt > new Date(baseMs + 60_000).toISOString(), "nächster Versuch liegt in der Zukunft");
+
+  const immediate = await runPaymentRecovery({ now: baseMs + 60_000, batchLimit: 10 });
+  assert.equal(immediate.processed, 0, "gestaffelter nächster Versuch läuft nicht sofort");
+
+  const at = nowIso();
+  run(
+    `INSERT INTO subscriptions
+       (id, user_id, plan, status, channel, provider, provider_customer_id, updated_at, created_at)
+     VALUES ('sub-r2-04', 'r2-04-retry-user', 'premium', 'none', 'web', 'stripe', 'cus_unmapped_r2_04', ?, ?)`,
+    at,
+    at,
+  );
+  const mapped = await runPaymentRecovery({ now: baseMs + 240_000, batchLimit: 10 });
+  assert.equal(mapped.processed, 1, "nach Ergänzung der Zuordnung genau eine Verarbeitung");
+  row = get<{
+    processing_state: string;
+    processing_attempts: number;
+    processed_at: string | null;
+  }>(
+    `SELECT processing_state, processing_attempts, processed_at FROM subscription_events
+     WHERE provider_event_id = 'r2-04-unmapped'`,
+  )!;
+  assert.equal(row.processing_state, "done");
+  assert.ok(row.processed_at);
+  assert.equal(row.processing_attempts, 3);
+  assert.equal(
+    get<{ status: string }>(`SELECT status FROM subscriptions WHERE user_id = 'r2-04-retry-user'`)!.status,
+    "active",
+  );
+  const versionAfter = get<{ state_version: number }>(
+    `SELECT state_version FROM subscriptions WHERE user_id = 'r2-04-retry-user'`,
+  )!.state_version;
+  const again = await runPaymentRecovery({ now: baseMs + 300_000, batchLimit: 10 });
+  assert.equal(again.processed, 0, "abgeschlossene ID wird nicht erneut verarbeitet");
+  assert.equal(
+    get<{ state_version: number }>(`SELECT state_version FROM subscriptions WHERE user_id = 'r2-04-retry-user'`)!
+      .state_version,
+    versionAfter,
+    "keine zweite Fachwirkung",
+  );
+});
+
+await check("R2-04: mehrere offene Ereignisse kommen mit kleinem Batch fair voran", async () => {
+  const baseSec = 1_800_500_500;
+  const baseMs = baseSec * 1000;
+  for (const [id, invoice, customer] of [
+    ["r2-04-fair-a", "in_fair_a", "cus_fair_a"],
+    ["r2-04-fair-b", "in_fair_b", "cus_fair_b"],
+  ] as const) {
+    await applyStripeEvent(
+      {
+        id,
+        type: "invoice.paid",
+        created: baseSec,
+        data: { object: { id: invoice, customer } },
+      },
+      { now: baseMs },
+    );
+  }
+  run(
+    `UPDATE subscription_events SET created_at = ? WHERE provider_event_id = 'r2-04-fair-a'`,
+    new Date(baseMs - 2000).toISOString(),
+  );
+  run(
+    `UPDATE subscription_events SET created_at = ? WHERE provider_event_id = 'r2-04-fair-b'`,
+    new Date(baseMs - 1000).toISOString(),
+  );
+  const first = await runPaymentRecovery({ now: baseMs + 60_000, batchLimit: 1 });
+  assert.equal(first.processed, 1);
+  const second = await runPaymentRecovery({ now: baseMs + 60_000, batchLimit: 1 });
+  assert.equal(second.processed, 1);
+  const rows = all<{ id: string; processing_state: string; processing_attempts: number }>(
+    `SELECT provider_event_id AS id, processing_state, processing_attempts
+     FROM subscription_events WHERE provider_event_id IN ('r2-04-fair-a', 'r2-04-fair-b')
+     ORDER BY provider_event_id`,
+  );
+  for (const row of rows) {
+    assert.equal(row.processing_state, "pending");
+    assert.equal(row.processing_attempts, 2, `Ereignis ${row.id} muss im zweiten Lauf drankommen`);
+  }
+});
+
+await check("R2-04/Outbox: Mailwiederholung je Lauf einmal, gestaffelt und fair", async () => {
+  const now = 1_800_600_000_000;
+  const first = enqueueMailSync(
+    { to: "r2-04-a@example.test", subject: "A", text: "A", kind: "subscription" },
+    { dedupeKey: "mail:r2-04-a", correlationId: "evt_r2_04_mail_a" },
+  );
+  const second = enqueueMailSync(
+    { to: "r2-04-b@example.test", subject: "B", text: "B", kind: "subscription" },
+    { dedupeKey: "mail:r2-04-b", correlationId: "evt_r2_04_mail_b" },
+  );
+  run(`UPDATE outbox_emails SET created_at = ? WHERE id = ?`, new Date(now - 2000).toISOString(), first.id);
+  run(`UPDATE outbox_emails SET created_at = ? WHERE id = ?`, new Date(now - 1000).toISOString(), second.id);
+  await withEmailKey(async () => {
+    let requests = 0;
+    await withFetch(
+      async () => {
+        requests++;
+        return jsonResponse({ message: "temporär" }, 503);
+      },
+      async () => {
+        const run1 = await runPaymentRecovery({ now, batchLimit: 1 });
+        assert.equal(run1.mailsAttempted, 1);
+        const run2 = await runPaymentRecovery({ now, batchLimit: 1 });
+        assert.equal(run2.mailsAttempted, 1);
+        const rows = all<{ id: string; attempts: number }>(
+          `SELECT id, attempts FROM outbox_emails WHERE id IN (?, ?) ORDER BY id`,
+          first.id,
+          second.id,
+        );
+        assert.equal(requests, 2, "jede Mail einmal je Lauf");
+        for (const row of rows) {
+          assert.equal(row.attempts, 1, `Mail ${row.id} darf im zweiten Lauf nicht doppelt versucht werden`);
+        }
+        for (const row of rows) {
+          const scheduled = get<{ next_attempt_at: string | null }>(
+            `SELECT next_attempt_at FROM outbox_emails WHERE id = ?`,
+            row.id,
+          )!;
+          assert.ok(
+            scheduled.next_attempt_at && scheduled.next_attempt_at > new Date(now).toISOString(),
+            "nächster Mailversuch liegt in der Zukunft",
+          );
+        }
+        const immediate = await runPaymentRecovery({ now, batchLimit: 10 });
+        assert.equal(immediate.mailsAttempted, 0, "gestaffelte Mails laufen nicht sofort erneut");
+        const later = await runPaymentRecovery({ now: now + 7_200_000, batchLimit: 1 });
+        assert.equal(later.mailsAttempted, 1);
+        assert.equal(requests, 3);
+      },
+    );
+  });
 });
 
 const failed = results.filter((result) => !result.ok);

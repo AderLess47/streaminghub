@@ -85,6 +85,7 @@ function migrateLocked(db: DatabaseSync) {
     ["last_attempt_at", "TEXT"],
     ["delivery_owner", "TEXT"],
     ["delivery_expires_at", "TEXT"],
+    ["next_attempt_at", "TEXT"],
   ];
   for (const [name, definition] of outboxAdditions) {
     addColumn(db, "outbox_emails", name, definition);
@@ -206,6 +207,7 @@ function migratePaymentEventsLocked(db: DatabaseSync) {
   addColumn(db, "subscription_events", "claim_expires_at", "TEXT");
   addColumn(db, "subscription_events", "event_created", "TEXT");
   addColumn(db, "subscription_events", "processing_attempts", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "subscription_events", "next_attempt_at", "TEXT");
   addColumn(db, "subscription_events", "last_error", "TEXT");
   addColumn(db, "subscription_events", "reconciliation_note", "TEXT");
   addColumn(db, "subscription_events", "legacy_processed_at", "TEXT");
@@ -215,6 +217,7 @@ function migratePaymentEventsLocked(db: DatabaseSync) {
   addColumn(db, "outbox_emails", "correlation_id", "TEXT");
   addColumn(db, "outbox_emails", "delivery_owner", "TEXT");
   addColumn(db, "outbox_emails", "delivery_expires_at", "TEXT");
+  addColumn(db, "outbox_emails", "next_attempt_at", "TEXT");
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_subscription_events_state ON subscription_events(processing_state, claim_expires_at, processed_at)",
   );

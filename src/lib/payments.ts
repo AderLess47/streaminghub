@@ -418,6 +418,16 @@ export type StripeEvent = {
 export const EVENT_CLAIM_LEASE_MS = 60_000;
 /** Obergrenze automatischer Wiederanläufe je Ereignis (R2 8.2). */
 export const MAX_EVENT_ATTEMPTS = 5;
+/** Zeitliche Staffelung automatischer Ereignis-Wiederholungen (R3). */
+export const EVENT_RETRY_BASE_DELAY_MS = 30_000;
+export const EVENT_RETRY_MAX_DELAY_MS = 3_600_000;
+
+function eventRetryDelayMs(attempts: number) {
+  return Math.min(
+    EVENT_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, attempts - 1),
+    EVENT_RETRY_MAX_DELAY_MS,
+  );
+}
 
 const SUPPORTED_STRIPE_EVENTS = new Set([
   "checkout.session.completed",
@@ -756,7 +766,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
           `UPDATE subscription_events
            SET processing_state = 'ambiguous', reconciliation_note = 'retry_exhausted',
                last_error = COALESCE(last_error, 'retry_exhausted'),
-               claim_owner = NULL, claim_expires_at = NULL
+               claim_owner = NULL, claim_expires_at = NULL, next_attempt_at = NULL
            WHERE provider_event_id = ? AND processed_at IS NULL`,
           event.id,
         );
@@ -766,7 +776,8 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         `UPDATE subscription_events
          SET processing_state = 'processing', claim_owner = ?, claim_expires_at = ?,
              event_created = COALESCE(event_created, ?),
-             processing_attempts = processing_attempts + 1, last_error = NULL
+             processing_attempts = processing_attempts + 1, last_error = NULL,
+             next_attempt_at = NULL
          WHERE provider_event_id = ? AND processed_at IS NULL
            AND (processing_state = 'pending' OR
                 (processing_state = 'processing' AND
@@ -782,17 +793,26 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
     if (!claimed) return { handled: true, duplicate: true as const };
   }
 
-  const releaseClaim = (errorText?: string) =>
-    run(
+  const releaseClaim = (errorText?: string) => {
+    const current = get<{ processing_attempts: number }>(
+      `SELECT processing_attempts FROM subscription_events WHERE provider_event_id = ?`,
+      event.id,
+    );
+    const nextAttemptAt = new Date(
+      now + eventRetryDelayMs(current?.processing_attempts ?? 1),
+    ).toISOString();
+    return run(
       `UPDATE subscription_events
        SET processing_state = 'pending', claim_owner = NULL, claim_expires_at = NULL,
-           last_error = COALESCE(?, last_error)
+           last_error = COALESCE(?, last_error), next_attempt_at = ?
        WHERE provider_event_id = ? AND processing_state = 'processing'
          AND claim_owner = ? AND processed_at IS NULL`,
       errorText ? errorText.slice(0, 500) : null,
+      nextAttemptAt,
       event.id,
       owner,
     );
+  };
 
   try {
     options.hooks?.afterClaim?.();
@@ -815,7 +835,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
       const ignored = run(
         `UPDATE subscription_events
          SET user_id = ?, processed_at = ?, processing_state = 'ignored',
-             claim_owner = NULL, claim_expires_at = NULL
+             claim_owner = NULL, claim_expires_at = NULL, next_attempt_at = NULL
          WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
         userId,
         nowText,
@@ -886,7 +906,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         const marked = run(
           `UPDATE subscription_events
            SET user_id = ?, processed_at = ?, processing_state = 'ignored',
-               claim_owner = NULL, claim_expires_at = NULL,
+               claim_owner = NULL, claim_expires_at = NULL, next_attempt_at = NULL,
                reconciliation_note = COALESCE(reconciliation_note, ?)
            WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
           userId,
@@ -907,7 +927,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         const marked = run(
           `UPDATE subscription_events
            SET user_id = ?, processing_state = 'ambiguous', processed_at = NULL,
-               claim_owner = NULL, claim_expires_at = NULL,
+               claim_owner = NULL, claim_expires_at = NULL, next_attempt_at = NULL,
                reconciliation_note = ?, last_error = ?
            WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
           userId,
@@ -932,25 +952,59 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         return markIgnored("older_than_watermark");
       }
 
-      // Gleichzeitige Kündigung: Eine Kündigung ist für dieselbe Abo-ID ein
-      // Abschluss; ein anderes Ereignis mit identischer Sekunde darf sie nicht
-      // wieder öffnen. Neue Abo-IDs und die Kündigung selbst bleiben zulässig.
+      // Abo-Identität des Ereignisses. Rechnungen tragen ihre Abo-ID im Feld
+      // `subscription`; fehlt sie, gilt die aktuell gespeicherte Abo-ID.
       const eventSubscriptionId =
         event.type === "checkout.session.completed"
           ? checkoutInfo!.subscriptionId
-          : invoiceSubscriptionId(object) ??
-            idOf(object.subscription) ??
-            (typeof object.id === "string" ? object.id : null);
+          : event.type === "invoice.paid" || event.type === "invoice.payment_failed"
+            ? invoiceSubscriptionId(object) ?? previousSub.provider_subscription_id
+            : idOf(object.subscription) ??
+              (typeof object.id === "string" ? object.id : null);
+      const previousSubscriptionId =
+        previousSub.provider === "stripe" ? previousSub.provider_subscription_id : null;
+      const sameStripeIdentity =
+        Boolean(previousSubscriptionId) &&
+        Boolean(eventSubscriptionId) &&
+        previousSubscriptionId === eventSubscriptionId;
+
+      // R2-03: Ein nachweislich beendeter Stripe-Vorgang derselben Abo-ID
+      // bleibt Endzustand. Gleichzeitige späte Erstellung/Änderung wird
+      // ignoriert, eine spätere Wiedereröffnung ist ein sichtbarer Konflikt;
+      // eine neue Abo-ID bleibt zulässig.
       if (
-        previousSub.event_watermark === eventTime &&
         previousSub.status === "canceled" &&
         previousSub.provider === "stripe" &&
-        eventSubscriptionId &&
-        previousSub.provider_subscription_id === eventSubscriptionId &&
-        event.type !== "customer.subscription.deleted" &&
-        event.type !== "customer.subscription.created"
+        sameStripeIdentity &&
+        event.type !== "customer.subscription.deleted"
       ) {
-        return markIgnored("equal_timestamp_after_cancellation");
+        if (previousSub.event_watermark === eventTime) {
+          return markIgnored("equal_timestamp_after_cancellation");
+        }
+        return markConflict("canceled_subscription_identity");
+      }
+
+      // R2-02: Aktueller Anbieter und aktuelle Abo-ID werden vor jeder
+      // Fachwirkung geprüft. Store-Abos werden nicht von Stripe überschrieben.
+      if (previousSub.provider !== "none" && previousSub.provider !== "stripe") {
+        return markConflict("provider_identity_mismatch");
+      }
+      if (
+        previousSub.provider === "stripe" &&
+        previousSubscriptionId &&
+        eventSubscriptionId &&
+        previousSubscriptionId !== eventSubscriptionId
+      ) {
+        const currentStatus = effectiveStatus(previousSub);
+        const allowsIdentitySwitch =
+          (event.type === "checkout.session.completed" ||
+            event.type === "customer.subscription.created" ||
+            event.type === "customer.subscription.updated") &&
+          currentStatus !== "active" &&
+          currentStatus !== "past_due";
+        if (!allowsIdentitySwitch) {
+          return markConflict("subscription_identity_mismatch");
+        }
       }
 
       const outboxIds: string[] = [];
@@ -1211,7 +1265,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
       const finished = run(
         `UPDATE subscription_events
          SET user_id = ?, processed_at = ?, processing_state = 'done',
-             claim_owner = NULL, claim_expires_at = NULL
+             claim_owner = NULL, claim_expires_at = NULL, next_attempt_at = NULL
          WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
         userId,
         nowText,
@@ -1238,7 +1292,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
 
     // Zustellung ausschließlich nach dem Commit und außerhalb der Transaktion.
     for (const id of outcome.outboxIds) {
-      await deliverOutboxMail(id, 1);
+      await deliverOutboxMail(id, 1, { now });
     }
 
     if (outcome.stale) {
@@ -1714,7 +1768,7 @@ export async function runPaymentRecovery(options: {
           `UPDATE subscription_events
            SET processing_state = 'ambiguous', reconciliation_note = 'retry_exhausted',
                last_error = 'lease_expired_retry_exhausted', claim_owner = NULL,
-               claim_expires_at = NULL
+               claim_expires_at = NULL, next_attempt_at = NULL
            WHERE provider_event_id = ? AND processing_state = 'processing' AND processed_at IS NULL`,
           row.provider_event_id,
         );
@@ -1724,7 +1778,7 @@ export async function runPaymentRecovery(options: {
           `UPDATE subscription_events
            SET processing_state = 'ambiguous', reconciliation_note = 'missing_event_created',
                last_error = 'missing_event_created', claim_owner = NULL,
-               claim_expires_at = NULL
+               claim_expires_at = NULL, next_attempt_at = NULL
            WHERE provider_event_id = ? AND processing_state = 'processing' AND processed_at IS NULL`,
           row.provider_event_id,
         );
@@ -1733,7 +1787,7 @@ export async function runPaymentRecovery(options: {
         run(
           `UPDATE subscription_events
            SET processing_state = 'pending', claim_owner = NULL, claim_expires_at = NULL,
-               last_error = 'lease_expired'
+               last_error = 'lease_expired', next_attempt_at = NULL
            WHERE provider_event_id = ? AND processing_state = 'processing' AND processed_at IS NULL`,
           row.provider_event_id,
         );
@@ -1754,7 +1808,7 @@ export async function runPaymentRecovery(options: {
         `UPDATE subscription_events
          SET processing_state = 'ambiguous', reconciliation_note = COALESCE(reconciliation_note, 'missing_event_created'),
              last_error = COALESCE(last_error, 'missing_event_created'),
-             claim_owner = NULL, claim_expires_at = NULL
+             claim_owner = NULL, claim_expires_at = NULL, next_attempt_at = NULL
          WHERE provider_event_id = ? AND processed_at IS NULL
            AND processing_state IN ('pending', 'processing')`,
         row.provider_event_id,
@@ -1763,7 +1817,14 @@ export async function runPaymentRecovery(options: {
     }
   });
 
+  // Pro Lauf wird jede Ereignis-ID höchstens einmal ausgewählt. Fällige
+  // Vorgänge werden nach ihrem nächsten Versuchszeitpunkt und Alter geordnet,
+  // damit mehrere offene Vorgänge auch bei kleinem Batch fair vorankommen.
+  const seenEventIds: string[] = [];
   for (let i = 0; i < batchLimit; i++) {
+    const exclusion = seenEventIds.length
+      ? ` AND provider_event_id NOT IN (${seenEventIds.map(() => "?").join(",")})`
+      : "";
     const row = get<{
       provider_event_id: string;
       event_type: string;
@@ -1774,9 +1835,14 @@ export async function runPaymentRecovery(options: {
        FROM subscription_events
        WHERE processing_state = 'pending' AND processed_at IS NULL
          AND event_created IS NOT NULL
-       ORDER BY created_at ASC LIMIT 1`,
+         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)${exclusion}
+       ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC, provider_event_id ASC
+       LIMIT 1`,
+      nowText,
+      ...seenEventIds,
     );
     if (!row) break;
+    seenEventIds.push(row.provider_event_id);
     let payload: Record<string, unknown>;
     try {
       payload = JSON.parse(row.payload) as Record<string, unknown>;
@@ -1784,7 +1850,8 @@ export async function runPaymentRecovery(options: {
       run(
         `UPDATE subscription_events
          SET processing_state = 'ambiguous', reconciliation_note = 'invalid_payload',
-             last_error = 'invalid_payload' WHERE provider_event_id = ? AND processing_state = 'pending'`,
+             last_error = 'invalid_payload', next_attempt_at = NULL
+         WHERE provider_event_id = ? AND processing_state = 'pending'`,
         row.provider_event_id,
       );
       summary.ambiguous++;
@@ -1813,7 +1880,11 @@ export async function runPaymentRecovery(options: {
     }
   }
 
+  const seenMailIds: string[] = [];
   for (let i = 0; i < batchLimit; i++) {
+    const exclusion = seenMailIds.length
+      ? ` AND id NOT IN (${seenMailIds.map(() => "?").join(",")})`
+      : "";
     const row = get<{ id: string }>(
       `SELECT id FROM outbox_emails
        WHERE status IN ('queued', 'failed')
@@ -1821,14 +1892,19 @@ export async function runPaymentRecovery(options: {
          AND kind IN ('subscription', 'system')
          AND (correlation_id IS NOT NULL OR dedupe_key LIKE 'mail:%')
          AND (delivery_expires_at IS NULL OR delivery_expires_at <= ?)
-       ORDER BY created_at ASC LIMIT 1`,
+         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)${exclusion}
+       ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC, id ASC
+       LIMIT 1`,
       OUTBOX_MAX_TOTAL_ATTEMPTS,
       nowText,
+      nowText,
+      ...seenMailIds,
     );
     if (!row) break;
+    seenMailIds.push(row.id);
     summary.mailsAttempted++;
     try {
-      const result = await deliverOutboxMail(row.id, 1);
+      const result = await deliverOutboxMail(row.id, 1, { now });
       if (result.delivered) summary.mailsDelivered++;
       else if (result.queued) summary.mailsQueued++;
       else summary.mailsFailed++;

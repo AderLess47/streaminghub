@@ -171,6 +171,8 @@ CREATE TABLE IF NOT EXISTS subscription_events (
   event_created TEXT,
   -- Anzahl der Übernahmeversuche; begrenzt automatische Wiederholungen.
   processing_attempts INTEGER NOT NULL DEFAULT 0,
+  -- Nächster automatischer Wiederholungszeitpunkt (R3); NULL = sofort fällig.
+  next_attempt_at TEXT,
   last_error TEXT,
   -- Grund der Klassifikation/Abstimmung (z. B. legacy_without_attribution).
   reconciliation_note TEXT,
@@ -296,7 +298,9 @@ CREATE TABLE IF NOT EXISTS outbox_emails (
   correlation_id TEXT,
   -- Kurzzeitige Zustell-Lease gegen parallele Doppelzustellung (WP-01 R2).
   delivery_owner TEXT,
-  delivery_expires_at TEXT
+  delivery_expires_at TEXT,
+  -- Nächster automatischer Zustellzeitpunkt (R3); NULL = sofort fällig.
+  next_attempt_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS email_suppressions (

@@ -88,3 +88,18 @@ export function maintenanceNavigationState(
   if (check.pathname !== pathname) return "pending";
   return check.active ? "blocked" : "allowed";
 }
+
+/**
+ * Beim Wechsel auf einen freigestellten Pfad wird die bisherige Prüfung für
+ * einen öffentlichen Pfad ungültig (R3 R2-05). Der freigestellte Pfad bleibt
+ * erlaubt; bei der Rückkehr auf einen öffentlichen Pfad ist der Zustand für
+ * diesen Pfad unbekannt und muss frisch geprüft werden.
+ */
+export function invalidateMaintenanceCheck(
+  check: MaintenanceCheck,
+  pathname: string,
+): MaintenanceCheck {
+  if (!isMaintenanceExemptPath(pathname)) return check;
+  if (check.pathname === pathname) return check;
+  return createMaintenanceCheck(pathname, false);
+}

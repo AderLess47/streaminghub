@@ -7,6 +7,7 @@ import { MaintenanceScreen } from "@/components/maintenance-screen";
 import {
   applyMaintenanceStatus,
   createMaintenanceCheck,
+  invalidateMaintenanceCheck,
   isMaintenanceExemptPath,
   maintenanceNavigationState,
   type MaintenanceCheck,
@@ -35,11 +36,14 @@ export function MaintenanceGuard({
   );
 
   // Ein neuer Server-Render (z. B. router.refresh) ist für den aktuellen Pfad
-  // maßgeblich und ersetzt einen älteren geprüften Stand.
+  // maßgeblich und ersetzt einen älteren geprüften Stand. Beim Betreten eines
+  // freigestellten Pfads wird die alte öffentliche Freigabe invalidiert, damit
+  // die Rückkehr den aktuellen Wartungszustand frisch prüft.
   useEffect(() => {
-    setCheck((current) =>
-      current.pathname === pathname ? createMaintenanceCheck(pathname, active) : current,
-    );
+    setCheck((current) => {
+      if (current.pathname === pathname) return createMaintenanceCheck(pathname, active);
+      return invalidateMaintenanceCheck(current, pathname);
+    });
   }, [active, pathname]);
 
   useEffect(() => {

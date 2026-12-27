@@ -28,6 +28,7 @@ const { previewAdminSubscriptionStatus, ADMIN_ACTIVE_GRANT_DAYS } = await import
   "@/lib/subscription-status"
 );
 const { setSubscriptionStatusAction } = await import("@/lib/actions/admin");
+const maintenancePaths = await import("@/lib/maintenance-paths");
 
 const results: { name: string; ok: boolean; detail?: string }[] = [];
 
@@ -445,6 +446,36 @@ await check("8.4-B: Deaktivierung während laufender Sitzung gibt die Client-Nav
 await check("8.4-B: fehlgeschlagene Statusprüfung blockiert öffentliche Seiten (fail closed)", () => {
   const failed = applyMaintenanceStatus("/premium", { ok: false });
   assert.equal(maintenanceNavigationState(failed, "/premium"), "blocked");
+  assert.equal(maintenanceNavigationState(failed, "/status"), "allowed");
+});
+
+await check("R2-05: freigestellter Zwischenpfad invalidiert öffentliche Freigabe; Rückkehr prüft neu", () => {
+  const invalidate = (maintenancePaths as Record<string, unknown>).invalidateMaintenanceCheck as
+    | ((check: { pathname: string; active: boolean }, pathname: string) => { pathname: string; active: boolean })
+    | undefined;
+  assert.equal(typeof invalidate, "function", "invalidateMaintenanceCheck muss vorhanden sein");
+  let guard = createMaintenanceCheck("/", false);
+  assert.equal(maintenanceNavigationState(guard, "/"), "allowed");
+  guard = invalidate!(guard, "/status");
+  assert.equal(maintenanceNavigationState(guard, "/status"), "allowed");
+  assert.equal(
+    maintenanceNavigationState(guard, "/"),
+    "pending",
+    "alte öffentliche Freigabe darf nach Zwischenpfad nicht fortbestehen",
+  );
+  guard = applyMaintenanceStatus("/", { ok: true, active: true });
+  assert.equal(maintenanceNavigationState(guard, "/"), "blocked");
+
+  let deactivated = createMaintenanceCheck("/", true);
+  deactivated = invalidate!(deactivated, "/status");
+  assert.equal(maintenanceNavigationState(deactivated, "/"), "pending");
+  deactivated = applyMaintenanceStatus("/", { ok: true, active: false });
+  assert.equal(maintenanceNavigationState(deactivated, "/"), "allowed");
+
+  let failed = createMaintenanceCheck("/", false);
+  failed = invalidate!(failed, "/status");
+  failed = applyMaintenanceStatus("/", { ok: false });
+  assert.equal(maintenanceNavigationState(failed, "/"), "blocked");
   assert.equal(maintenanceNavigationState(failed, "/status"), "allowed");
 });
 
