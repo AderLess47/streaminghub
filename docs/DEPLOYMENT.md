@@ -578,9 +578,22 @@ fly releases -a streaminghub-org
 fly deploy --image <image-der-vorherigen-version> -a streaminghub-org
 ```
 
-Die Datenbank bleibt dabei unverändert; additive Spalten stören die alte
-Version nicht. Nur wenn eine Migration Daten umgeschrieben hätte, wäre ein
-Backup-Restore nötig – bei den bisherigen Änderungen ist das nicht der Fall.
+Die Datenbank bleibt beim reinen Image-Rollback unverändert; additive Spalten
+stören die alte Version nicht. Nur wenn eine Migration Daten umgeschrieben
+hätte, wäre ein Backup-Restore nötig.
+
+**Rückfall über die WP-01-Zahlungsmigration (`wp01_payment_events_v1`):** Die
+Migration ergänzt `subscription_events.processing_state`, `claim_owner`,
+`claim_expires_at` sowie die Outbox-Spalten additiv und markiert migrierte
+Altzeilen als `legacy` (bzw. `done`/`ambiguous` bei teilweise migrierten
+Ständen). Der frühere `main`-Code (`0dda972`) kann das migrierte Schema lesen
+und schreibt neue Ereignisse wieder mit dem Default `legacy`. Für einen
+Rückfall müssen jedoch zuerst alle neuen Zahlungsprozesse gestoppt sein
+(Schreibpause), damit kein `processing`-Claim und kein laufender Outbox-Auftrag
+zurückbleibt; mehrdeutige Ereignisse (`ambiguous`) sind vorher fachlich
+abzustimmen. Eine pauschale erneute Zustellung offener Ereignisse unter
+Altcode ist keine Abhilfe. Verbindliche Schritte und Abnahmekriterien stehen im
+Übergabedokument `WP01_R1_MIGRATION_ROLLBACK.md`.
 
 ### 12.6 Was der Deploy nicht erledigt
 
@@ -631,3 +644,37 @@ Schritt nach einem Deploy.
 Das Prüf-Konto sieht dieselben Daten wie ein Support-Mitarbeiter. Es sollte
 deshalb nicht für den Alltag genutzt und bei Personalwechsel gelöscht werden
 (Aktionen im Sicherheitsprotokoll bleiben erhalten).
+
+### 12.8 Wartungsmodus, Kundensuche und Abonnementstatus (WP-01)
+
+**Wartungsmodus (`MAINTENANCE_MODE=1`):** Der Zugangsvertrag ist zentral in
+`src/lib/maintenance-paths.ts` definiert und wird sowohl im Root-Layout
+(Server) als auch von `MaintenanceGuard` (Client-Navigation innerhalb einer
+bereits geladenen App) verwendet. Gesperrt sind öffentliche Marketing- und
+Informationsseiten (`/`, `/premium`, `/contact`, …). Erreichbar bleiben:
+`/admin` (inklusive Login und MFA), `/status`, `/api` (inklusive Webhooks),
+`/_next`, `/app.apk`, `/dashboard`, `/login`, `/register`, `/forgot-password`,
+`/reset-password`, `/activate` sowie die Rechtsseiten `/widerruf`,
+`/kuendigung`, `/withdrawal`, `/privacy`, `/terms`, `/imprint`,
+`/barrierefreiheit`, `/subscription-terms` und `/account-deletion`. Personal
+(`support`/`admin`) mit vollständiger Sitzung ist nie gesperrt; ausstehende
+MFA-Sitzungen werden wie Gäste behandelt und erreichen nur die freigestellten
+Wege. `/adminx` oder `/statusfoo` gelten nicht als freigestellt (Präfixe
+matchen nur exakt oder mit `/`).
+
+**Kundensuche (`/admin/customers`):** Filterung, gefilterte Gesamtzahl,
+Sortierung (`created_at DESC, id DESC`) und Blätterung laufen vollständig auf
+dem Server (`src/lib/admin-customers.ts`). Das Suchformular ist ein GET ohne
+`page`, daher beginnt ein Filterwechsel auf Seite 1; Zurücksetzen entfernt
+`q`. `%`, `_` und `\` werden im Suchbegriff maskiert (`ESCAPE '\'`).
+
+**Abonnementstatus (`/admin/subscriptions`):** `support` und `admin` dürfen den
+Status manuell setzen (Rollenmatrix in `/admin/roles`, `docs/DEPLOYMENT.md`
+12.7). Bei Status `active` ohne gültige laufende Periode (fehlend, abgelaufen
+oder unlesbar) gewährt die Aktion 30 Tage ab jetzt – ausdrücklich auch bei
+Apple-/Amazon-Store-Abos, weil `subscriptions.status` und
+`current_period_end` kanalübergreifend dieselbe Laufzeit-Wahrheit sind. Eine
+gültige Periode bleibt erhalten. Bestätigungsdialog und Erfolgsmeldung nennen
+die konkrete Wirkung (Gewährung mit Datum oder Erhalt der Periode); die
+Änderung setzt `event_watermark` und wird im Audit-Protokoll mit Kanal,
+Anbieter, `grantDays` und `grantedUntil` erfasst.
