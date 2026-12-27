@@ -657,7 +657,14 @@ deshalb nicht für den Alltag genutzt und bei Personalwechsel gelöscht werden
 **Wartungsmodus (`MAINTENANCE_MODE=1`):** Der Zugangsvertrag ist zentral in
 `src/lib/maintenance-paths.ts` definiert und wird sowohl im Root-Layout
 (Server) als auch von `MaintenanceGuard` (Client-Navigation innerhalb einer
-bereits geladenen App) verwendet. Gesperrt sind öffentliche Marketing- und
+bereits geladenen App) verwendet. Bei jeder Client-Navigation prüft der Guard
+für nicht freigestellte Pfade den aktuellen Wartungszustand über
+`GET /api/maintenance/status` (Antwort `{ "active": boolean }`, `no-store`;
+Personal mit vollständiger Sitzung erhält `false`, ausstehende MFA-Sitzungen
+werden wie Gäste behandelt) und zeigt bis zur Antwort keinen Inhalt. Schlägt
+der Abruf fehl, gelten öffentliche Seiten als gesperrt (fail closed), während
+freigestellte Wege erreichbar bleiben. So wirken Aktivierung und Deaktivierung
+auch ohne Neuladen in einer offenen App. Gesperrt sind öffentliche Marketing- und
 Informationsseiten (`/`, `/premium`, `/contact`, …). Erreichbar bleiben:
 `/admin` (inklusive Login und MFA), `/status`, `/api` (inklusive Webhooks),
 `/_next`, `/app.apk`, `/dashboard`, `/login`, `/register`, `/forgot-password`,

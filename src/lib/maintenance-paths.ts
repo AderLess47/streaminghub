@@ -49,3 +49,42 @@ export function isMaintenanceExemptPath(pathname: string) {
 export function isMaintenanceBlocked(pathname: string, isStaffUser: boolean) {
   return !isStaffUser && !isMaintenanceExemptPath(pathname);
 }
+
+/**
+ * Zuletzt bekannter oder frisch geprüfter Wartungszustand für einen Pfad.
+ * Der Client-Guard startet mit dem Wert aus dem Server-Render und ersetzt ihn
+ * nach jeder Client-Navigation durch den aktuellen Stand der Statusroute.
+ */
+export type MaintenanceCheck = { pathname: string; active: boolean };
+
+export type MaintenanceNavigationState = "allowed" | "pending" | "blocked";
+
+export function createMaintenanceCheck(pathname: string, active: boolean): MaintenanceCheck {
+  return { pathname, active };
+}
+
+/**
+ * Ergebnis eines Statusabrufs für eine Client-Navigation. Schlägt der Abruf
+ * fehl, gelten öffentliche Seiten als gesperrt (fail closed); freigestellte
+ * Wege bleiben unabhängig davon erreichbar.
+ */
+export function applyMaintenanceStatus(
+  pathname: string,
+  result: { ok: boolean; active?: boolean },
+): MaintenanceCheck {
+  return { pathname, active: !result.ok || result.active === true };
+}
+
+/**
+ * Entscheidung für die offene App: Freigestellte Pfade sind sofort erlaubt,
+ * für alle anderen Pfade muss der aktuelle Stand geprüft sein. Solange die
+ * Prüfung läuft, wird weder Inhalt noch Wartungsseite geraten.
+ */
+export function maintenanceNavigationState(
+  check: MaintenanceCheck,
+  pathname: string,
+): MaintenanceNavigationState {
+  if (isMaintenanceExemptPath(pathname)) return "allowed";
+  if (check.pathname !== pathname) return "pending";
+  return check.active ? "blocked" : "allowed";
+}

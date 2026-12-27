@@ -15,7 +15,15 @@ process.env.EMAIL_API_KEY = "";
 const { all, get, nowIso, run } = await import("@/lib/db");
 const { createSession } = await import("@/lib/session");
 const { listCustomers } = await import("@/lib/admin-customers");
-const { isMaintenanceBlocked, isMaintenanceExemptPath } = await import("@/lib/maintenance-paths");
+const {
+  applyMaintenanceStatus,
+  createMaintenanceCheck,
+  isMaintenanceBlocked,
+  isMaintenanceExemptPath,
+  maintenanceNavigationState,
+} = await import("@/lib/maintenance-paths");
+const { setMaintenanceMode } = await import("@/lib/maintenance");
+const { GET: maintenanceStatus } = await import("@/app/api/maintenance/status/route");
 const { previewAdminSubscriptionStatus, ADMIN_ACTIVE_GRANT_DAYS } = await import(
   "@/lib/subscription-status"
 );
@@ -369,6 +377,75 @@ await check("N01: ausstehende MFA-Sitzung darf Status nicht setzen", async () =>
     `SELECT status, current_period_end FROM subscriptions WHERE user_id = 'nr-canceled'`,
   );
   assert.deepEqual(unchanged, before);
+});
+
+/* ------------------------------------------------------------------ 8.4-B */
+
+await check("8.4-B: Aktivierung während laufender Sitzung blockiert die Client-Navigation in der offenen App", async () => {
+  setMaintenanceMode(false);
+  sessionToken.value = null;
+  try {
+    // Eine bereits geöffnete App wurde ohne Wartungsmodus geladen (active=false).
+    let guard = createMaintenanceCheck("/", false);
+    assert.equal(maintenanceNavigationState(guard, "/"), "allowed");
+
+    setMaintenanceMode(true);
+    // Die Client-Navigation darf den Inhalt nicht zeigen, solange der aktuelle
+    // Zustand nicht geprüft ist.
+    assert.equal(maintenanceNavigationState(guard, "/premium"), "pending");
+    const response = await maintenanceStatus();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const payload = (await response.json()) as { active: boolean };
+    assert.equal(payload.active, true, "Gast erhält den aktuellen Wartungszustand");
+    guard = applyMaintenanceStatus("/premium", { ok: true, active: payload.active });
+    assert.equal(maintenanceNavigationState(guard, "/premium"), "blocked");
+    // Freigestellte Seiten bleiben unabhängig von der Prüfung erreichbar.
+    assert.equal(maintenanceNavigationState(guard, "/status"), "allowed");
+
+    // Personal mit vollständiger Sitzung ist nie gesperrt; ausstehende
+    // MFA-Sitzungen und Kunden werden wie Gäste behandelt.
+    sessionToken.value = await createSession("support-1");
+    const supportResponse = await maintenanceStatus();
+    assert.deepEqual(await supportResponse.json(), { active: false });
+    sessionToken.value = await createSession("support-1", { mfaOk: false });
+    const pendingResponse = await maintenanceStatus();
+    assert.deepEqual(await pendingResponse.json(), { active: true });
+    sessionToken.value = await createSession("nr-valid");
+    const customerResponse = await maintenanceStatus();
+    assert.deepEqual(await customerResponse.json(), { active: true });
+  } finally {
+    sessionToken.value = null;
+    setMaintenanceMode(false);
+  }
+});
+
+await check("8.4-B: Deaktivierung während laufender Sitzung gibt die Client-Navigation wieder frei", async () => {
+  setMaintenanceMode(true);
+  sessionToken.value = null;
+  try {
+    // Tab wurde während des Wartungsmodus auf einer freigestellten Seite geladen.
+    let guard = createMaintenanceCheck("/status", true);
+    assert.equal(maintenanceNavigationState(guard, "/status"), "allowed");
+
+    setMaintenanceMode(false);
+    assert.equal(maintenanceNavigationState(guard, "/"), "pending");
+    const response = await maintenanceStatus();
+    assert.equal(response.status, 200);
+    const payload = (await response.json()) as { active: boolean };
+    assert.equal(payload.active, false, "Gast erhält den aktuellen Zustand nach Deaktivierung");
+    guard = applyMaintenanceStatus("/", { ok: true, active: payload.active });
+    assert.equal(maintenanceNavigationState(guard, "/"), "allowed");
+  } finally {
+    sessionToken.value = null;
+    setMaintenanceMode(false);
+  }
+});
+
+await check("8.4-B: fehlgeschlagene Statusprüfung blockiert öffentliche Seiten (fail closed)", () => {
+  const failed = applyMaintenanceStatus("/premium", { ok: false });
+  assert.equal(maintenanceNavigationState(failed, "/premium"), "blocked");
+  assert.equal(maintenanceNavigationState(failed, "/status"), "allowed");
 });
 
 const failed = results.filter((result) => !result.ok);
