@@ -167,8 +167,11 @@ seedUser("kunde-1", "store@example.test");
 seedUser("kunde-2", "ohne-abo@example.test");
 seedUser("kunde-3", "web@example.test");
 seedUser("admin-1", "admin@example.test", "admin");
-seedSubscription("sub-apple", "kunde-1", "apple", "2026-12-01T00:00:00.000Z");
-seedSubscription("sub-web", "kunde-3", "web", "2026-12-15T00:00:00.000Z");
+// Periodenende in der Zukunft: feste Daten wuerden den Test mit der Zeit rot machen.
+const APPLE_PERIOD_END = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+const WEB_PERIOD_END = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
+seedSubscription("sub-apple", "kunde-1", "apple", APPLE_PERIOD_END);
+seedSubscription("sub-web", "kunde-3", "web", WEB_PERIOD_END);
 
 let withdrawalReference = "";
 
@@ -281,7 +284,7 @@ await check("Kuendigung eines Store-Abos wird belegt", async () => {
   const record = findContractRequest(body.reference);
   assert.equal(record?.status, "store_channel");
   assert.equal(record?.channel, "apple");
-  assert.equal(record?.effectiveAt, "2026-12-01T00:00:00.000Z");
+  assert.equal(record?.effectiveAt, APPLE_PERIOD_END);
 
   const sent = mails();
   assert.equal(sent.length, 2);
