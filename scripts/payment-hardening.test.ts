@@ -510,9 +510,14 @@ async function withFetch(
   }
 }
 
-function checkoutSessionResponse(subscriptionId: string, createdAt: number, userId: string) {
+function checkoutSessionResponse(
+  subscriptionId: string,
+  createdAt: number,
+  userId: string,
+  sessionId = "cs_r2_delay",
+) {
   return jsonResponse({
-    id: "cs_r2_delay",
+    id: sessionId,
     created: createdAt,
     status: "complete",
     payment_status: "paid",
@@ -2315,7 +2320,7 @@ await check("R3-02: Checkout-Erstellung und Bestätigung gleichzeitig sowie Fehl
         return gate.promise;
       }
       if (url.includes("/checkout/sessions/cs_confirm")) {
-        return checkoutSessionResponse("sub_confirmed", 1_800_720_000, "r3-02-confirm");
+        return checkoutSessionResponse("sub_confirmed", 1_800_720_000, "r3-02-confirm", "cs_confirm");
       }
       if (url.endsWith("/expire")) {
         expireCalls++;

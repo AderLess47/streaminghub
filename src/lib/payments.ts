@@ -203,6 +203,217 @@ function mapStripeStatus(status: string | undefined): SubscriptionStatus {
   }
 }
 
+/* -------------------- WP-01 R8: gemeinsame Zahlungsregeln -------------------- */
+
+/**
+ * Einheitliche Zahlungsstatus-Regel für Webhook, Reconcile und Recovery.
+ * Nur ausdrücklich bezahlte Sitzungen oder solche ohne Zahlungspflicht dürfen
+ * eine neue Berechtigung auslösen. `undefined` bleibt für bestehende
+ * Webhook-/Fixture-Formate ohne Zahlungspflicht zulässig; jedes andere
+ * ausdrückliche Status (insbesondere `unpaid`) ist ungeklärt.
+ */
+type CheckoutPaymentRule = {
+  settled: boolean;
+  reason: "paid" | "no_payment_required" | "not_required_by_absence" | "unpaid" | "other";
+};
+
+function checkoutPaymentRule(paymentStatus: unknown): CheckoutPaymentRule {
+  if (paymentStatus === undefined) {
+    return { settled: true, reason: "not_required_by_absence" };
+  }
+  if (paymentStatus === "paid") return { settled: true, reason: "paid" };
+  if (paymentStatus === "no_payment_required") {
+    return { settled: true, reason: "no_payment_required" };
+  }
+  if (paymentStatus === "unpaid") return { settled: false, reason: "unpaid" };
+  return { settled: false, reason: "other" };
+}
+
+type CheckoutCompletionDecision = {
+  active: boolean;
+  payment: CheckoutPaymentRule;
+  closeReason: "payment_pending" | "subscription_changed";
+  reason:
+    | "active"
+    | "session_not_complete"
+    | "payment_unsettled"
+    | "subscription_not_active";
+};
+
+/**
+ * Gemeinsame Übergangsentscheidung: Eine neue aktive Berechtigung entsteht
+ * nur bei vollständiger Sitzung, geklärter Zahlung und aktivem Anbieter-Abo.
+ * Andere Fälle bleiben sichtbar blockiert und dürfen keine Bestätigung mailen.
+ */
+function evaluateCheckoutCompletion(input: {
+  sessionStatus: unknown;
+  paymentStatus: unknown;
+  subscriptionStatus: SubscriptionStatus;
+}): CheckoutCompletionDecision {
+  const payment = checkoutPaymentRule(input.paymentStatus);
+  if (input.sessionStatus !== "complete") {
+    return {
+      active: false,
+      payment,
+      closeReason: "payment_pending",
+      reason: "session_not_complete",
+    };
+  }
+  if (!payment.settled) {
+    return {
+      active: false,
+      payment,
+      closeReason: "payment_pending",
+      reason: "payment_unsettled",
+    };
+  }
+  if (input.subscriptionStatus !== "active") {
+    return {
+      active: false,
+      payment,
+      closeReason: "payment_pending",
+      reason: "subscription_not_active",
+    };
+  }
+  return {
+    active: true,
+    payment,
+    closeReason: "subscription_changed",
+    reason: "active",
+  };
+}
+
+type PaymentOwnerEvidence = {
+  expectedSessionId?: string | null;
+  observedSessionId?: string | null;
+  signedInUserId?: string | null;
+  metadataUserId?: string | null;
+  clientReferenceId?: string | null;
+  customerId?: string | null;
+  subscriptionId?: string | null;
+  providerSubscriptionMetadataUserId?: string | null;
+  providerSubscriptionCustomerId?: string | null;
+};
+
+type PaymentOwnerResolution =
+  | { ok: true; userId: string }
+  | {
+      ok: false;
+      reason:
+        | "no_user"
+        | "session_id_mismatch"
+        | "customer_identity_mismatch"
+        | "subscription_identity_mismatch"
+        | "account_identity_conflict";
+      details: string[];
+    };
+
+function findUserIdsByCustomerId(customerId: string | null | undefined) {
+  if (!customerId) return [] as string[];
+  return all<{ user_id: string }>(
+    `SELECT DISTINCT user_id FROM subscriptions WHERE provider_customer_id = ?`,
+    customerId,
+  ).map((row) => row.user_id);
+}
+
+function findUserIdsBySubscriptionId(subscriptionId: string | null | undefined) {
+  if (!subscriptionId) return [] as string[];
+  return all<{ user_id: string }>(
+    `SELECT DISTINCT user_id FROM subscriptions WHERE provider_subscription_id = ?`,
+    subscriptionId,
+  ).map((row) => row.user_id);
+}
+
+/**
+ * WP-01 R8/R7-01: Alle verfügbaren Kontobeweise werden gleichrangig geprüft.
+ * Keine Feldpriorität darf einen Widerspruch übergehen. Quellen sind erwartete
+ * und beobachtete Sitzungs-ID, angemeldetes Konto, lokaler Checkout-Vorgang,
+ * metadata.userId, client_reference_id sowie lokale und Anbieter-Zuordnungen
+ * von Kunde und Abo.
+ */
+function resolvePaymentOwner(evidence: PaymentOwnerEvidence): PaymentOwnerResolution {
+  if (
+    evidence.expectedSessionId &&
+    evidence.observedSessionId !== evidence.expectedSessionId
+  ) {
+    return {
+      ok: false,
+      reason: "session_id_mismatch",
+      details: [
+        `expected_session=${evidence.expectedSessionId}`,
+        `observed_session=${evidence.observedSessionId ?? "<missing>"}`,
+      ],
+    };
+  }
+
+  const owners = new Map<string, Set<string>>();
+  const add = (source: string, value: unknown) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    const set = owners.get(source) ?? new Set<string>();
+    set.add(trimmed);
+    owners.set(source, set);
+  };
+
+  add("signed_in", evidence.signedInUserId);
+  add("metadata", evidence.metadataUserId);
+  add("client_reference", evidence.clientReferenceId);
+  add("provider_subscription_metadata", evidence.providerSubscriptionMetadataUserId);
+
+  const sessionId = evidence.observedSessionId ?? evidence.expectedSessionId ?? null;
+  if (sessionId) {
+    for (const row of all<{ user_id: string }>(
+      `SELECT DISTINCT user_id FROM checkout_attempts WHERE provider_session_id = ?`,
+      sessionId,
+    )) {
+      add("local_attempt", row.user_id);
+    }
+  }
+  for (const uid of findUserIdsByCustomerId(evidence.customerId)) {
+    add("local_customer", uid);
+  }
+  for (const uid of findUserIdsByCustomerId(evidence.providerSubscriptionCustomerId)) {
+    add("provider_subscription_customer", uid);
+  }
+  for (const uid of findUserIdsBySubscriptionId(evidence.subscriptionId)) {
+    add("local_subscription", uid);
+  }
+
+  const allOwners = new Set<string>();
+  for (const values of owners.values()) {
+    for (const value of values) allOwners.add(value);
+  }
+  const details = [...owners.entries()].flatMap(([source, values]) =>
+    [...values].sort().map((value) => `${source}=${value}`),
+  );
+
+  if (allOwners.size === 0) {
+    return { ok: false, reason: "no_user", details };
+  }
+  if (
+    evidence.customerId &&
+    evidence.providerSubscriptionCustomerId &&
+    evidence.customerId !== evidence.providerSubscriptionCustomerId
+  ) {
+    details.push(
+      `session_customer=${evidence.customerId}`,
+      `subscription_customer=${evidence.providerSubscriptionCustomerId}`,
+    );
+    return { ok: false, reason: "customer_identity_mismatch", details };
+  }
+  if (allOwners.size > 1) {
+    if (owners.has("local_customer") || owners.has("provider_subscription_customer")) {
+      return { ok: false, reason: "customer_identity_mismatch", details };
+    }
+    if (owners.has("local_subscription")) {
+      return { ok: false, reason: "subscription_identity_mismatch", details };
+    }
+    return { ok: false, reason: "account_identity_conflict", details };
+  }
+  return { ok: true, userId: [...allOwners][0] };
+}
+
 function patchSubscription(
   userId: string,
   patch: {
@@ -497,10 +708,11 @@ function closeCheckoutAttemptsForSubscriptionTx(
       `UPDATE checkout_attempts
        SET status = 'completed', closed_at = ?, close_reason = 'checkout_completed',
            claim_owner = NULL, claim_expires_at = NULL, last_error = NULL, updated_at = ?
-       WHERE provider_session_id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+       WHERE provider_session_id = ? AND user_id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
       options.at,
       options.at,
       options.completedSessionId,
+      userId,
     );
   }
   run(
@@ -519,7 +731,15 @@ function closeCheckoutAttemptsForSubscriptionTx(
  * zugehörigen offenen Vorgang sichtbar; der Konflikt bleibt in
  * `subscription_events` zur Abstimmung erhalten.
  */
-function closeCheckoutAttemptBySessionTx(sessionId: string, note: string, at: string) {
+function closeCheckoutAttemptBySessionTx(
+  sessionId: string,
+  note: string,
+  at: string,
+  userId?: string | null,
+) {
+  // WP-01 R8: Abschluss- und Konfliktupdates bleiben an Sitzung UND Konto
+  // gebunden. Ohne eindeutiges Konto wird kein fremder Vorgang verändert.
+  if (!userId) return;
   // WP-01 R7/R6-03: Ein widersprüchliches oder überholtes Abschlussereignis
   // beweist keinen bestätigten Ablauf. Der Vorgang bleibt aktiv blockierend
   // (`expiring`) und wird erst nach vertrauenswürdiger Klärung freigegeben.
@@ -527,11 +747,12 @@ function closeCheckoutAttemptBySessionTx(sessionId: string, note: string, at: st
     `UPDATE checkout_attempts
      SET status = 'expiring', close_reason = ?, last_error = ?,
          claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
-     WHERE provider_session_id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+     WHERE provider_session_id = ? AND user_id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
     note,
     note,
     at,
     sessionId,
+    userId,
   );
 }
 
@@ -689,6 +910,8 @@ type StripeCheckoutSessionStatusPayload = {
   payment_status?: string;
   metadata?: Record<string, string>;
   client_reference_id?: string;
+  customer?: unknown;
+  subscription?: unknown;
 };
 
 type CheckoutExpireResult =
@@ -723,19 +946,33 @@ async function inspectStripeCheckoutSession(
     if (payload.id !== sessionId) {
       return { kind: "unknown", error: "session_id_mismatch" };
     }
-    const metadataUser =
-      typeof payload.metadata?.userId === "string" && payload.metadata.userId
-        ? payload.metadata.userId
+    const subscriptionObject =
+      payload.subscription && typeof payload.subscription === "object"
+        ? (payload.subscription as StripeSubscriptionObject)
         : null;
-    const referenceUser =
-      typeof payload.client_reference_id === "string" && payload.client_reference_id
-        ? payload.client_reference_id
-        : null;
-    if (metadataUser && referenceUser && metadataUser !== referenceUser) {
-      return { kind: "unknown", error: "session_identity_conflict" };
+    const binding = resolvePaymentOwner({
+      expectedSessionId: sessionId,
+      observedSessionId: typeof payload.id === "string" ? payload.id : null,
+      signedInUserId: expectedUserId,
+      metadataUserId:
+        typeof payload.metadata?.userId === "string" ? payload.metadata.userId : null,
+      clientReferenceId:
+        typeof payload.client_reference_id === "string" ? payload.client_reference_id : null,
+      customerId: idOf(payload.customer),
+      subscriptionId: idOf(payload.subscription),
+      providerSubscriptionMetadataUserId:
+        typeof subscriptionObject?.metadata?.userId === "string"
+          ? subscriptionObject.metadata.userId
+          : null,
+      providerSubscriptionCustomerId: subscriptionObject ? idOf(subscriptionObject.customer) : null,
+    });
+    if (!binding.ok) {
+      return {
+        kind: "unknown",
+        error: binding.reason === "session_id_mismatch" ? "session_id_mismatch" : "session_identity_mismatch",
+      };
     }
-    const owner = metadataUser ?? referenceUser;
-    if (!owner || owner !== expectedUserId) {
+    if (binding.userId !== expectedUserId) {
       return { kind: "unknown", error: "session_identity_mismatch" };
     }
     const status = typeof payload.status === "string" ? payload.status : "";
@@ -961,6 +1198,23 @@ async function performAttemptExpiry(
     return { ok: true };
   }
   if (expiration.kind === "completed") {
+    // WP-01 R8: Auch der Recovery-Pfad verwendet dieselbe Zahlungsregel.
+    // Eine ungeklärte Zahlung schließt den Vorgang nie als completed und
+    // erzeugt weder Berechtigung noch Bestätigungsmail.
+    const payment = checkoutPaymentRule(expiration.paymentStatus);
+    if (!payment.settled) {
+      recordCheckoutExpiryFailureTx({
+        attemptId: row.id,
+        reason,
+        now,
+        nowText,
+        errorText: "session_completed_payment_pending",
+        expiryClaimOwner: expiryOwner,
+        unknown: false,
+        overrideCloseReason: "provider_completed",
+      });
+      return { ok: false };
+    }
     const currentSub = getSubscription(row.user_id);
     if (currentSub && effectiveStatus(currentSub) === "active") {
       // Der Abschluss ist bereits durch ein aktives, vertrauenswürdig
@@ -973,11 +1227,12 @@ async function performAttemptExpiry(
                provider_result_unknown = 0, last_error = NULL, next_attempt_at = NULL,
                auto_retry_exhausted = 0, claim_owner = NULL, claim_expires_at = NULL,
                expiry_claim_owner = NULL, expiry_claim_expires_at = NULL, updated_at = ?
-           WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}
+           WHERE id = ? AND user_id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}
              AND expiry_claim_owner = ?`,
           nowText,
           nowText,
           row.id,
+          row.user_id,
           expiryOwner,
         );
       });
@@ -988,10 +1243,7 @@ async function performAttemptExpiry(
       reason,
       now,
       nowText,
-      errorText:
-        expiration.paymentStatus === "paid" || expiration.paymentStatus === "no_payment_required"
-          ? "session_completed_reconciliation_required"
-          : "session_completed_payment_pending",
+      errorText: "session_completed_reconciliation_required",
       expiryClaimOwner: expiryOwner,
       unknown: false,
       overrideCloseReason: "provider_completed",
@@ -1134,9 +1386,24 @@ export async function createWebCheckout(params: {
           active.claim_expires_at !== null &&
           Date.parse(active.claim_expires_at) > now;
         if (leaseLive) return { kind: "in_progress", attempt: active };
+        // WP-01 R8/R7-03: Bei der Übernahme einer abgelaufenen Lease werden
+        // Herkunft und mögliche frühere Anbieterwirkung atomar geprüft.
+        // Legacy-Defaults (0 Versuche, unknown=0) beweisen keine
+        // Nichterstellung; die Übernahme markiert sie vor jedem neuen Aufruf
+        // als versucht und unbekannt. R7-Zeilen bleiben unverändert, weil
+        // ihr Versuchszähler bereits vor dem Anbieteraufruf atomar gesetzt wird.
         const claimed = run(
           `UPDATE checkout_attempts
-           SET claim_owner = ?, claim_expires_at = ?, updated_at = ?
+           SET claim_owner = ?, claim_expires_at = ?, updated_at = ?,
+               provider_attempts = CASE
+                 WHEN COALESCE(attempt_origin, 'legacy') <> 'r7'
+                   AND provider_session_id IS NULL
+                   AND provider_attempts = 0
+                 THEN 1 ELSE provider_attempts END,
+               provider_result_unknown = CASE
+                 WHEN COALESCE(attempt_origin, 'legacy') <> 'r7'
+                   AND provider_session_id IS NULL
+                 THEN 1 ELSE provider_result_unknown END
            WHERE id = ? AND status = 'creating'
              AND (claim_owner IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?)`,
           owner,
@@ -2149,12 +2416,40 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
 
     const object = event.data.object;
     const metadata = (object.metadata as Record<string, string> | undefined) ?? {};
-    const userId =
-      metadata.userId ??
-      (typeof object.client_reference_id === "string" ? object.client_reference_id : undefined) ??
-      findUserByCustomerId(idOf(object.customer) ?? undefined);
+    const metadataUserId = typeof metadata.userId === "string" ? metadata.userId : null;
+    const clientReferenceId =
+      typeof object.client_reference_id === "string" ? object.client_reference_id : null;
+    const checkoutSessionId =
+      event.type === "checkout.session.completed" && typeof object.id === "string"
+        ? object.id
+        : null;
+    const invoiceResolution =
+      event.type === "invoice.paid" || event.type === "invoice.payment_failed"
+        ? resolveInvoiceSubscription(event.data.object)
+        : null;
+    const baseSubscriptionId =
+      event.type === "checkout.session.completed"
+        ? idOf(object.subscription)
+        : event.type.startsWith("customer.subscription.")
+          ? idOf(object)
+          : invoiceResolution?.kind === "subscription"
+            ? invoiceResolution.subscriptionId
+            : null;
+    // WP-01 R8: Kontozuordnung vor jeder fachlichen Wirkung und ohne
+    // Feldpriorität prüfen. Ein vorläufiger Konflikt wird in der Transaktion
+    // sichtbar als Konflikt dokumentiert; eine externe Abfrage ist dann nicht
+    // erforderlich.
+    const baseBinding = resolvePaymentOwner({
+      expectedSessionId: checkoutSessionId,
+      observedSessionId: checkoutSessionId,
+      metadataUserId,
+      clientReferenceId,
+      customerId: idOf(object.customer),
+      subscriptionId: baseSubscriptionId,
+    });
+    let userId = baseBinding.ok ? baseBinding.userId : "";
 
-    if (!userId) {
+    if (!baseBinding.ok && baseBinding.reason === "no_user") {
       // Für die Abstimmung gespeichert, aber nicht zuordenbar: Claim wieder
       // freigeben, damit ein späterer Retry erneut prüfen kann.
       releaseClaim("no_user");
@@ -2162,12 +2457,16 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
     }
 
     if (!SUPPORTED_STRIPE_EVENTS.has(event.type)) {
+      if (!baseBinding.ok) {
+        releaseClaim(baseBinding.reason);
+        return { handled: false, reason: baseBinding.reason, duplicate: false as const };
+      }
       const ignored = run(
         `UPDATE subscription_events
          SET user_id = ?, processed_at = ?, processing_state = 'ignored',
              claim_owner = NULL, claim_expires_at = NULL, next_attempt_at = NULL
          WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
-        userId,
+        baseBinding.userId,
         nowText,
         event.id,
         owner,
@@ -2187,15 +2486,16 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
       priceCents: number | undefined;
       priceId: string | undefined;
       plan: ReturnType<typeof planPatch>;
+      providerMetadataUserId: string | null;
+      providerCustomerId: string | null;
     } | null = null;
-    if (event.type === "checkout.session.completed") {
-      const sessionId = typeof object.id === "string" ? object.id : null;
+    if (event.type === "checkout.session.completed" && baseBinding.ok) {
       const subscriptionId = idOf(object.subscription);
       const customerId = idOf(object.customer);
       const subscription = subscriptionId ? await fetchSubscription(subscriptionId) : null;
       const checkoutPrice = subscription?.items?.data?.[0]?.price;
       checkoutInfo = {
-        sessionId,
+        sessionId: checkoutSessionId,
         subscriptionId,
         customerId,
         status: subscription ? mapStripeStatus(subscription.status) : "pending",
@@ -2205,13 +2505,13 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
           typeof checkoutPrice?.unit_amount === "number" ? checkoutPrice.unit_amount : undefined,
         priceId: checkoutPrice?.id,
         plan: planPatch(checkoutPrice?.id),
+        providerMetadataUserId:
+          typeof subscription?.metadata?.userId === "string"
+            ? subscription.metadata.userId
+            : null,
+        providerCustomerId: subscription ? idOf(subscription.customer) : null,
       };
     }
-
-    const invoiceResolution =
-      event.type === "invoice.paid" || event.type === "invoice.payment_failed"
-        ? resolveInvoiceSubscription(event.data.object)
-        : null;
 
     const outcome = transaction(() => {
       const claim = get<{
@@ -2236,14 +2536,14 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         throw new ClaimLostError();
       }
 
-      const markIgnored = (note: string) => {
+      const markIgnored = (note: string, ownerId: string = userId) => {
         const marked = run(
           `UPDATE subscription_events
            SET user_id = ?, processed_at = ?, processing_state = 'ignored',
                claim_owner = NULL, claim_expires_at = NULL, next_attempt_at = NULL,
                reconciliation_note = COALESCE(reconciliation_note, ?)
            WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
-          userId,
+          ownerId,
           nowText,
           note,
           event.id,
@@ -2251,7 +2551,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         );
         if (Number(marked.changes ?? 0) !== 1) throw new ClaimLostError();
         if (event.type === "checkout.session.completed" && typeof object.id === "string") {
-          closeCheckoutAttemptBySessionTx(object.id, note, nowText);
+          closeCheckoutAttemptBySessionTx(object.id, note, nowText, ownerId);
         }
         return {
           stale: true as const,
@@ -2260,22 +2560,31 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
           outboxIds: [] as string[],
         };
       };
-      const markConflict = (note: string) => {
+      const markConflict = (
+        note: string,
+        conflictUserId: string | null = userId || null,
+      ) => {
         const marked = run(
           `UPDATE subscription_events
            SET user_id = ?, processing_state = 'ambiguous', processed_at = NULL,
                claim_owner = NULL, claim_expires_at = NULL, next_attempt_at = NULL,
                reconciliation_note = ?, last_error = ?
            WHERE provider_event_id = ? AND claim_owner = ? AND processed_at IS NULL`,
-          userId,
+          conflictUserId,
           note,
           note,
           event.id,
           owner,
         );
         if (Number(marked.changes ?? 0) !== 1) throw new ClaimLostError();
-        if (event.type === "checkout.session.completed" && typeof object.id === "string") {
-          closeCheckoutAttemptBySessionTx(object.id, note, nowText);
+        if (
+          event.type === "checkout.session.completed" &&
+          typeof object.id === "string" &&
+          conflictUserId &&
+          note !== "account_identity_conflict" &&
+          note !== "session_id_mismatch"
+        ) {
+          closeCheckoutAttemptBySessionTx(object.id, note, nowText, conflictUserId);
         }
         return {
           stale: false as const,
@@ -2285,6 +2594,48 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
           outboxIds: [] as string[],
         };
       };
+
+      // WP-01 R8: Kontobindung in der Schreibtransaktion erneut aus dem
+      // aktuellen Datenbankstand und den unveränderlichen Anbieterdaten
+      // ableiten. Ein paralleler Wechsel darf keine veraltete Zuordnung
+      // anwenden.
+      const binding = resolvePaymentOwner({
+        expectedSessionId: checkoutSessionId,
+        observedSessionId: checkoutSessionId,
+        metadataUserId,
+        clientReferenceId,
+        customerId: idOf(object.customer),
+        subscriptionId:
+          event.type === "checkout.session.completed"
+            ? (checkoutInfo?.subscriptionId ?? idOf(object.subscription))
+            : event.type.startsWith("customer.subscription.")
+              ? idOf(object)
+              : invoiceResolution?.kind === "subscription"
+                ? invoiceResolution.subscriptionId
+                : null,
+        providerSubscriptionMetadataUserId:
+          event.type === "checkout.session.completed"
+            ? (checkoutInfo?.providerMetadataUserId ?? null)
+            : event.type.startsWith("customer.subscription.")
+              ? metadataUserId
+              : null,
+        providerSubscriptionCustomerId:
+          event.type === "checkout.session.completed"
+            ? (checkoutInfo?.providerCustomerId ?? null)
+            : event.type.startsWith("customer.subscription.")
+              ? idOf(object.customer)
+              : null,
+      });
+      if (!binding.ok) {
+        return markConflict(
+          binding.reason === "no_user" ? "account_identity_conflict" : binding.reason,
+          null,
+        );
+      }
+      if (baseBinding.ok && binding.userId !== baseBinding.userId) {
+        return markConflict("account_identity_conflict", null);
+      }
+      userId = binding.userId;
 
       // R4/R3-01: Rechnungsidentität vor jeder Fachwirkung prüfen. Eine
       // fehlende oder widersprüchliche Abo-ID ist kein Treffer auf das aktuell
@@ -2375,10 +2726,48 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         if (id) outboxIds.push(id);
       };
       let status: SubscriptionStatus | null = null;
+      const checkoutDecision =
+        event.type === "checkout.session.completed" && checkoutInfo
+          ? evaluateCheckoutCompletion({
+              sessionStatus: "complete",
+              paymentStatus: object.payment_status,
+              subscriptionStatus: checkoutInfo.status,
+            })
+          : null;
+      let advanceWatermark = true;
 
       switch (event.type) {
         case "checkout.session.completed": {
           const info = checkoutInfo!;
+          const decision = checkoutDecision!;
+          // WP-01 R8/R7-02: Eine ungeklärte Zahlung darf weder eine neue
+          // Berechtigung noch eine Bestätigung auslösen. Vorhandene legitime
+          // Rechte und der bisherige Abo-Zustand bleiben unverändert.
+          if (!decision.payment.settled) {
+            status = null;
+            advanceWatermark = false;
+            break;
+          }
+          const purchaseMarkerKey = `mail:purchase-confirmation:${
+            info.subscriptionId ?? info.sessionId
+          }`;
+          const alreadyConfirmed =
+            decision.active &&
+            effectiveStatus(previousSub) === "active" &&
+            previousSub.provider === "stripe" &&
+            info.subscriptionId !== null &&
+            previousSub.provider_subscription_id === info.subscriptionId &&
+            Boolean(
+              get<{ id: string }>(
+                `SELECT id FROM subscription_events WHERE provider_event_id = ? LIMIT 1`,
+                purchaseMarkerKey,
+              ),
+            );
+          if (alreadyConfirmed) {
+            status = info.status;
+            advanceWatermark = false;
+            break;
+          }
           status = info.status;
           patchSubscription(userId, {
             status,
@@ -2390,7 +2779,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
             priceId: info.priceId,
             ...info.plan,
           });
-          if (status === "active" && info.sessionId) {
+          if (decision.active && info.sessionId) {
             pushOutbox(
               queuePurchaseConfirmationTx({
                 userId,
@@ -2621,23 +3010,16 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         }
       }
 
-      // WP-01 R5/R7: Ein offener Checkout-Vorgang endet nur mit einer
-      // bestätigten, fachlich abgeschlossenen Sitzung (completed). Bei
-      // ausstehender Zahlung oder unklarer Abo-Wirkung bleibt er blockierend
-      // `expiring`, damit kein zweiter Kauf vor der Klärung entsteht.
-      const checkoutSessionId = typeof object.id === "string" ? object.id : null;
+      // WP-01 R8: Ein offener Checkout-Vorgang endet nur mit einer
+      // bestätigten, fachlich abgeschlossenen Sitzung (completed), die an
+      // Sitzung UND Konto gebunden ist. Bei ungeklärter Zahlung oder unklarer
+      // Abo-Wirkung bleibt er blockierend `expiring`.
       const checkoutEvent =
         event.type === "checkout.session.completed" && checkoutSessionId !== null;
-      const checkoutPaymentSettled =
-        checkoutInfo !== null &&
-        checkoutInfo.status === "active" &&
-        (object.payment_status === undefined ||
-          object.payment_status === "paid" ||
-          object.payment_status === "no_payment_required");
+      const checkoutCompleted = Boolean(checkoutEvent && checkoutDecision?.active);
       closeCheckoutAttemptsForSubscriptionTx(userId, {
-        completedSessionId:
-          checkoutEvent && checkoutPaymentSettled ? checkoutSessionId : null,
-        reason: checkoutEvent && !checkoutPaymentSettled ? "payment_pending" : "subscription_changed",
+        completedSessionId: checkoutCompleted ? checkoutSessionId : null,
+        reason: checkoutEvent && !checkoutCompleted ? "payment_pending" : "subscription_changed",
         at: nowText,
       });
 
@@ -2645,7 +3027,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
       // Transaktion wird zurückgerollt, auch der Marker.
       options.hooks?.beforeCommit?.();
 
-      markSubscriptionWatermark(userId, eventTime);
+      if (advanceWatermark) markSubscriptionWatermark(userId, eventTime);
       const finished = run(
         `UPDATE subscription_events
          SET user_id = ?, processed_at = ?, processing_state = 'done',
@@ -2811,11 +3193,33 @@ export async function reconcileCheckoutSession(
     client_reference_id?: string;
   };
 
-  const owner = session.metadata?.userId ?? session.client_reference_id;
-  if (!owner || owner !== userId) {
-    return { ok: false, code: "forbidden", message: "Diese Sitzung gehört zu einem anderen Konto." };
+  const observedSessionId = typeof session.id === "string" ? session.id : null;
+  const metadataUserId =
+    typeof session.metadata?.userId === "string" ? session.metadata.userId : null;
+  const clientReferenceId =
+    typeof session.client_reference_id === "string" ? session.client_reference_id : null;
+  const initialSubscriptionId = idOf(session.subscription);
+  const identityEvidence = {
+    expectedSessionId: sessionId,
+    observedSessionId,
+    signedInUserId: userId,
+    metadataUserId,
+    clientReferenceId,
+    customerId: idOf(session.customer),
+    subscriptionId: initialSubscriptionId,
+  };
+  // WP-01 R8/R7-01: Alle verfügbaren Kontobeweise gleichrangig prüfen.
+  // Ein Widerspruch wird sichtbar als forbidden abgewiesen und verändert
+  // weder Abo noch Vorgang noch Outbox.
+  const initialBinding = resolvePaymentOwner(identityEvidence);
+  if (!initialBinding.ok || initialBinding.userId !== userId) {
+    return {
+      ok: false,
+      code: "forbidden",
+      message: "Die Kontozuordnung der Checkout-Sitzung ist widersprüchlich oder gehört zu einem anderen Konto.",
+    };
   }
-  if (session.status !== "complete" || session.payment_status === "unpaid") {
+  if (session.status !== "complete" || !checkoutPaymentRule(session.payment_status).settled) {
     return {
       ok: false,
       code: "not_complete",
@@ -2830,8 +3234,30 @@ export async function reconcileCheckoutSession(
       : ((subscriptionValue as StripeSubscriptionObject | null) ?? null);
   const subscriptionId =
     typeof subscriptionValue === "string" ? subscriptionValue : idOf(subscriptionValue);
+  const providerSubscriptionMetadataUserId =
+    typeof subscription?.metadata?.userId === "string" ? subscription.metadata.userId : null;
+  const providerSubscriptionCustomerId = subscription ? idOf(subscription.customer) : null;
+  const fullIdentityEvidence = {
+    ...identityEvidence,
+    subscriptionId,
+    providerSubscriptionMetadataUserId,
+    providerSubscriptionCustomerId,
+  };
+  const fullBinding = resolvePaymentOwner(fullIdentityEvidence);
+  if (!fullBinding.ok || fullBinding.userId !== userId) {
+    return {
+      ok: false,
+      code: "forbidden",
+      message: "Die Kontozuordnung der Checkout-Sitzung ist widersprüchlich oder gehört zu einem anderen Konto.",
+    };
+  }
 
   const status = subscription ? mapStripeStatus(subscription.status) : "pending";
+  const completion = evaluateCheckoutCompletion({
+    sessionStatus: session.status,
+    paymentStatus: session.payment_status,
+    subscriptionStatus: status,
+  });
   const periodEnd = isoFromSeconds(subscription?.current_period_end) ?? null;
   const outboxIds: string[] = [];
   const watermark =
@@ -2839,9 +3265,16 @@ export async function reconcileCheckoutSession(
       ? new Date(Math.floor(session.created) * 1000).toISOString()
       : eventWatermark();
   let stale = false;
+  let identityConflict = false;
   let staleMessage = "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.";
   try {
     transaction(() => {
+      // WP-01 R8: Kontobindung in der Schreibtransaktion erneut prüfen.
+      const transactionBinding = resolvePaymentOwner(fullIdentityEvidence);
+      if (!transactionBinding.ok || transactionBinding.userId !== userId) {
+        identityConflict = true;
+        return;
+      }
       const current = ensureSubscription(userId);
       const currentVersion = current.state_version ?? 0;
       const identicalConfirmation =
@@ -2866,6 +3299,15 @@ export async function reconcileCheckoutSession(
         stale = false;
         return;
       }
+      if (identicalConfirmation) {
+        // Bereits identisch bestätigt: keine weitere Status-/Mailwirkung.
+        closeCheckoutAttemptsForSubscriptionTx(userId, {
+          completedSessionId: session.id ?? sessionId,
+          reason: "subscription_changed",
+          at: nowIso(),
+        });
+        return;
+      }
       if (
         current.event_watermark &&
         (watermark < current.event_watermark ||
@@ -2888,7 +3330,7 @@ export async function reconcileCheckoutSession(
         },
         snapshotVersion,
       );
-      if (status === "active" && session.id) {
+      if (completion.active && session.id) {
         const id = queuePurchaseConfirmationTx({
           userId,
           sessionId: session.id,
@@ -2902,14 +3344,21 @@ export async function reconcileCheckoutSession(
         markSubscriptionWatermark(userId, watermark);
       }
       closeCheckoutAttemptsForSubscriptionTx(userId, {
-        completedSessionId: status === "active" ? (session.id ?? sessionId) : null,
-        reason: status === "active" ? "subscription_changed" : "payment_pending",
+        completedSessionId: completion.active ? (session.id ?? sessionId) : null,
+        reason: completion.active ? "subscription_changed" : "payment_pending",
         at: nowIso(),
       });
     });
   } catch (error) {
     if (error instanceof SubscriptionStateChangedError) return { ok: false, code: "stale", message: staleMessage };
     throw error;
+  }
+  if (identityConflict) {
+    return {
+      ok: false,
+      code: "forbidden",
+      message: "Die Kontozuordnung der Checkout-Sitzung ist widersprüchlich oder gehört zu einem anderen Konto.",
+    };
   }
   if (stale) return { ok: false, code: "stale", message: staleMessage };
   for (const id of outboxIds) await deliverOutboxMail(id, 1);

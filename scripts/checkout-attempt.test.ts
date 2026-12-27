@@ -3589,6 +3589,645 @@ await check("R6/R5-02-L: gleichzeitige Webhook-Verarbeitung und Recovery erhalte
   });
 });
 
+/* ------------------- WP-01 R8: R7-01/02/03-Regressionstests ------------ */
+
+await check("R8/R7-01-A: Webhook-Kontokonflikt zwischen lokalem Vorgang und metadata.userId bleibt ohne Wirkung", async () => {
+  seedUser("r8-webhook-b");
+  seedUser("r8-webhook-c");
+  const provider = createProvider();
+  const t0 = Date.UTC(2027, 0, 1, 9, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r8-webhook-b",
+      email: "r8-webhook-b@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    assert.equal(created.ok && created.sessionId, "cs_1");
+    provider.markCompleted("cs_1", "paid");
+    let subscriptionFetches = 0;
+    provider.setOnSubscriptionGet((id) => {
+      subscriptionFetches++;
+      return id === "sub_r8_webhook"
+        ? jsonResponse({
+            id: "sub_r8_webhook",
+            customer: "cus_r8_webhook",
+            status: "active",
+            current_period_end: Math.floor(t0 / 1000) + 30 * 86_400,
+            cancel_at_period_end: false,
+          })
+        : null;
+    });
+    const beforeB = subscriptionRow("r8-webhook-b")!;
+    const beforeC = subscriptionRow("r8-webhook-c");
+    const event = await applyStripeEvent({
+      id: "evt_r8_webhook_conflict",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 100,
+      data: {
+        object: {
+          id: "cs_1",
+          subscription: "sub_r8_webhook",
+          customer: "cus_r8_webhook",
+          metadata: { userId: "r8-webhook-c" },
+          payment_status: "paid",
+        },
+      },
+    });
+    assert.equal(event.handled, false);
+    assert.equal(event.reason, "account_identity_conflict");
+    assert.equal(subscriptionFetches, 0, "Konflikt wird vor externer Abfrage erkannt");
+    const afterB = subscriptionRow("r8-webhook-b")!;
+    assert.deepEqual(afterB, beforeB, "lokales Konto bleibt unverändert");
+    const afterC = subscriptionRow("r8-webhook-c");
+    if (beforeC) {
+      assert.deepEqual(afterC, beforeC, "fremdes Konto bleibt unverändert");
+    } else {
+      assert.equal(afterC, undefined, "fremdes Konto erhält kein Abo");
+    }
+    assert.notEqual(afterC?.status, "active");
+    const rows = attemptRows("r8-webhook-b");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "ready", "fremder Vorgang wird nicht abgeschlossen");
+    assert.equal(rows[0].close_reason, null);
+    assert.equal(outboxCount(), 0, "keine Bestätigungsmail");
+    const eventRow = get<{ processing_state: string; reconciliation_note: string }>(
+      `SELECT processing_state, reconciliation_note FROM subscription_events WHERE provider_event_id = ?`,
+      "evt_r8_webhook_conflict",
+    );
+    assert.equal(eventRow?.processing_state, "ambiguous");
+    assert.equal(eventRow?.reconciliation_note, "account_identity_conflict");
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    console.log(
+      `MESSUNG r8-webhook-conflict: b=${afterB.status} c=${afterC?.status ?? "none"} vorgang=${rows[0].status} mails=${outboxCount()} grund=${event.reason}`,
+    );
+  });
+});
+
+await check("R8/R7-01-B: serverseitiger Abgleich mit fremder metadata.userId oder falscher Sitzungs-ID bleibt forbidden", async () => {
+  seedUser("r8-recon-d");
+  seedUser("r8-recon-e");
+  const provider = createProvider();
+  const t0 = Date.UTC(2027, 0, 1, 10, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r8-recon-d",
+      email: "r8-recon-d@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.markCompleted("cs_1", "paid");
+    let subscriptionFetches = 0;
+    provider.setOnSessionGet((id) =>
+      id === "cs_1"
+        ? jsonResponse({
+            id: "cs_1",
+            status: "complete",
+            payment_status: "paid",
+            customer: "cus_r8_recon",
+            metadata: { userId: "r8-recon-e" },
+            client_reference_id: "r8-recon-e",
+            subscription: "sub_r8_recon",
+          })
+        : null,
+    );
+    provider.setOnSubscriptionGet((id) => {
+      subscriptionFetches++;
+      return id === "sub_r8_recon"
+        ? jsonResponse({
+            id: "sub_r8_recon",
+            customer: "cus_r8_recon",
+            status: "active",
+            current_period_end: Math.floor(t0 / 1000) + 30 * 86_400,
+            cancel_at_period_end: false,
+            metadata: { userId: "r8-recon-e" },
+          })
+        : null;
+    });
+    const beforeD = subscriptionRow("r8-recon-d")!;
+    const beforeE = subscriptionRow("r8-recon-e");
+    const result = await reconcileCheckoutSession("cs_1", "r8-recon-d");
+    assert.equal(result.ok, false);
+    assert.equal(!result.ok && result.code, "forbidden");
+    assert.equal(subscriptionFetches, 0, "Widerspruch vor externer Abo-Abfrage erkannt");
+    assert.deepEqual(subscriptionRow("r8-recon-d"), beforeD);
+    const afterE = subscriptionRow("r8-recon-e");
+    if (beforeE) assert.deepEqual(afterE, beforeE);
+    else assert.equal(afterE, undefined);
+    let rows = attemptRows("r8-recon-d");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "ready");
+    assert.equal(outboxCount(), 0);
+
+    provider.setOnSessionGet((id) =>
+      id === "cs_1"
+        ? jsonResponse({
+            id: "cs_other",
+            status: "complete",
+            payment_status: "paid",
+            customer: "cus_r8_recon",
+            metadata: { userId: "r8-recon-d" },
+            client_reference_id: "r8-recon-d",
+            subscription: "sub_r8_recon",
+          })
+        : null,
+    );
+    const wrongSession = await reconcileCheckoutSession("cs_1", "r8-recon-d");
+    assert.equal(wrongSession.ok, false);
+    assert.equal(!wrongSession.ok && wrongSession.code, "forbidden");
+    rows = attemptRows("r8-recon-d");
+    assert.equal(rows[0].status, "ready");
+    assert.deepEqual(subscriptionRow("r8-recon-d"), beforeD);
+    assert.equal(outboxCount(), 0);
+    console.log(
+      `MESSUNG r8-recon-conflict: d=${subscriptionRow("r8-recon-d")!.status} e=${afterE?.status ?? "none"} vorgang=${rows[0].status} mails=${outboxCount()}`,
+    );
+  });
+});
+
+await check("R8/R7-01-C: konsistente bezahlte Sitzung aktiviert das richtige Konto genau einmal", async () => {
+  seedUser("r8-consistent");
+  const provider = createProvider();
+  const t0 = Date.UTC(2027, 0, 1, 11, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r8-consistent",
+      email: "r8-consistent@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.markCompleted("cs_1", "paid");
+    const subscriptionObject = {
+      id: "sub_r8_consistent",
+      customer: "cus_r8_consistent",
+      status: "active",
+      current_period_end: Math.floor(t0 / 1000) + 30 * 86_400,
+      cancel_at_period_end: false,
+      metadata: { userId: "r8-consistent" },
+    };
+    provider.setOnSubscriptionGet((id) =>
+      id === "sub_r8_consistent" ? jsonResponse(subscriptionObject) : null,
+    );
+    const event = await applyStripeEvent({
+      id: "evt_r8_consistent",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 100,
+      data: {
+        object: {
+          id: "cs_1",
+          subscription: "sub_r8_consistent",
+          customer: "cus_r8_consistent",
+          metadata: { userId: "r8-consistent" },
+          client_reference_id: "r8-consistent",
+          payment_status: "paid",
+        },
+      },
+    });
+    assert.equal(event.handled, true);
+    assert.equal(event.status, "active");
+    let sub = subscriptionRow("r8-consistent")!;
+    assert.equal(sub.status, "active");
+    assert.equal(sub.provider_subscription_id, "sub_r8_consistent");
+    let rows = attemptRows("r8-consistent");
+    assert.equal(rows[0].status, "completed");
+    assert.equal(rows[0].close_reason, "checkout_completed");
+    assert.equal(outboxCount(), 1);
+    const version = sub.state_version;
+    const duplicate = await applyStripeEvent({
+      id: "evt_r8_consistent",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 100,
+      data: { object: { id: "cs_1", subscription: "sub_r8_consistent", customer: "cus_r8_consistent", metadata: { userId: "r8-consistent" }, client_reference_id: "r8-consistent", payment_status: "paid" } },
+    });
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(outboxCount(), 1);
+    assert.equal(subscriptionRow("r8-consistent")!.state_version, version);
+    provider.setOnSessionGet((id) =>
+      id === "cs_1"
+        ? jsonResponse({
+            id: "cs_1",
+            created: Math.floor(t0 / 1000),
+            status: "complete",
+            payment_status: "paid",
+            customer: "cus_r8_consistent",
+            metadata: { userId: "r8-consistent" },
+            client_reference_id: "r8-consistent",
+            subscription: subscriptionObject,
+          })
+        : null,
+    );
+    const reconciled = await reconcileCheckoutSession("cs_1", "r8-consistent");
+    assert.equal(reconciled.ok, true, JSON.stringify(reconciled));
+    assert.equal(reconciled.ok && reconciled.status, "active");
+    sub = subscriptionRow("r8-consistent")!;
+    assert.equal(sub.status, "active");
+    assert.equal(sub.provider_subscription_id, "sub_r8_consistent");
+    assert.equal(sub.state_version, version, "keine zweite Statuswirkung");
+    rows = attemptRows("r8-consistent");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "completed");
+    assert.equal(outboxCount(), 1, "genau eine Bestätigungsmail");
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    console.log(
+      `MESSUNG r8-consistent: abo=${sub.status} vorgang=${rows[0].status} mails=${outboxCount()} version=${sub.state_version}`,
+    );
+  });
+});
+
+await check("R8/R7-02-A: complete + unpaid + active erzeugt keine Berechtigung, keine Mail und bleibt geschützt", async () => {
+  seedUser("r8-unpaid-active");
+  const provider = createProvider();
+  const t0 = Date.UTC(2027, 0, 1, 12, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r8-unpaid-active",
+      email: "r8-unpaid-active@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.markCompleted("cs_1", "unpaid");
+    provider.setOnSubscriptionGet((id) =>
+      id === "sub_r8_unpaid"
+        ? jsonResponse({
+            id: "sub_r8_unpaid",
+            customer: "cus_r8_unpaid",
+            status: "active",
+            current_period_end: Math.floor(t0 / 1000) + 30 * 86_400,
+            cancel_at_period_end: false,
+            metadata: { userId: "r8-unpaid-active" },
+          })
+        : null,
+    );
+    const before = subscriptionRow("r8-unpaid-active")!;
+    const unpaid = await applyStripeEvent({
+      id: "evt_r8_unpaid_active",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 100,
+      data: {
+        object: {
+          id: "cs_1",
+          subscription: "sub_r8_unpaid",
+          customer: "cus_r8_unpaid",
+          metadata: { userId: "r8-unpaid-active" },
+          client_reference_id: "r8-unpaid-active",
+          payment_status: "unpaid",
+        },
+      },
+    });
+    assert.equal(unpaid.handled, true);
+    let sub = subscriptionRow("r8-unpaid-active")!;
+    assert.notEqual(sub.status, "active", "ungeklärte Zahlung aktiviert nicht");
+    assert.equal(sub.provider_subscription_id, before.provider_subscription_id);
+    assert.equal(sub.state_version, before.state_version);
+    let rows = attemptRows("r8-unpaid-active");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "expiring", "Vorgang bleibt bis zur Klärung geschützt");
+    assert.equal(rows[0].close_reason, "payment_pending");
+    assert.equal(outboxCount(), 0, "keine Kaufbestätigung");
+
+    const blocked = await createWebCheckout({
+      userId: "r8-unpaid-active",
+      email: "r8-unpaid-active@example.test",
+      locale: "de",
+      couponId: "coupon_conv_r5",
+      now: t0 + 1_000,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(!blocked.ok && blocked.code, "expiry_failed");
+    rows = attemptRows("r8-unpaid-active");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "expiring");
+    assert.equal(rows[0].last_error, "session_completed_payment_pending");
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(outboxCount(), 0);
+
+    provider.markCompleted("cs_1", "paid");
+    const paid = await applyStripeEvent({
+      id: "evt_r8_paid_after_unpaid",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 200,
+      data: {
+        object: {
+          id: "cs_1",
+          subscription: "sub_r8_unpaid",
+          customer: "cus_r8_unpaid",
+          metadata: { userId: "r8-unpaid-active" },
+          client_reference_id: "r8-unpaid-active",
+          payment_status: "paid",
+        },
+      },
+    });
+    assert.equal(paid.handled, true);
+    assert.equal(paid.status, "active");
+    sub = subscriptionRow("r8-unpaid-active")!;
+    assert.equal(sub.status, "active");
+    assert.equal(sub.provider_subscription_id, "sub_r8_unpaid");
+    rows = attemptRows("r8-unpaid-active");
+    assert.equal(rows[0].status, "completed");
+    assert.equal(rows[0].close_reason, "checkout_completed");
+    assert.equal(outboxCount(), 1, "genau eine Kaufbestätigung");
+    const version = sub.state_version;
+
+    const duplicate = await applyStripeEvent({
+      id: "evt_r8_paid_after_unpaid",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 200,
+      data: {
+        object: {
+          id: "cs_1",
+          subscription: "sub_r8_unpaid",
+          customer: "cus_r8_unpaid",
+          metadata: { userId: "r8-unpaid-active" },
+          client_reference_id: "r8-unpaid-active",
+          payment_status: "paid",
+        },
+      },
+    });
+    assert.equal(duplicate.duplicate, true);
+    assert.equal(outboxCount(), 1);
+    assert.equal(subscriptionRow("r8-unpaid-active")!.state_version, version);
+
+    const subscriptionObject = {
+      id: "sub_r8_unpaid",
+      customer: "cus_r8_unpaid",
+      status: "active",
+      current_period_end: Math.floor(t0 / 1000) + 30 * 86_400,
+      cancel_at_period_end: false,
+      metadata: { userId: "r8-unpaid-active" },
+    };
+    provider.setOnSessionGet((id) =>
+      id === "cs_1"
+        ? jsonResponse({
+            id: "cs_1",
+            created: Math.floor(t0 / 1000),
+            status: "complete",
+            payment_status: "paid",
+            customer: "cus_r8_unpaid",
+            metadata: { userId: "r8-unpaid-active" },
+            client_reference_id: "r8-unpaid-active",
+            subscription: subscriptionObject,
+          })
+        : null,
+    );
+    const parallel = await Promise.all([
+      reconcileCheckoutSession("cs_1", "r8-unpaid-active"),
+      reconcileCheckoutSession("cs_1", "r8-unpaid-active"),
+      reconcileCheckoutSession("cs_1", "r8-unpaid-active"),
+    ]);
+    for (const result of parallel) {
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(result.ok && result.status, "active");
+    }
+    sub = subscriptionRow("r8-unpaid-active")!;
+    assert.equal(sub.status, "active");
+    assert.equal(sub.provider_subscription_id, "sub_r8_unpaid");
+    assert.equal(sub.state_version, version, "genau eine fachliche Wirkung");
+    rows = attemptRows("r8-unpaid-active");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "completed");
+    assert.equal(outboxCount(), 1, "höchstens eine Bestätigung");
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    console.log(
+      `MESSUNG r8-unpaid-active: unpaid_abo=${before.status} unpaid_vorgang=expiring paid_abo=${sub.status} mails=${outboxCount()} version=${sub.state_version}`,
+    );
+  });
+});
+
+await check("R8/R7-02-B: bestehende legitime Rechte bleiben bei ungeklärter Zahlung erhalten", async () => {
+  seedUser("r8-legit");
+  seedSubscriptionRow("r8-legit", {
+    status: "active",
+    provider: "stripe",
+    customerId: "cus_r8_legit",
+    subscriptionId: "sub_r8_legit",
+    stateVersion: 2,
+  });
+  const provider = createProvider();
+  const t0 = Date.UTC(2027, 0, 1, 13, 0, 0);
+  await provider.withProvider(async () => {
+    provider.setOnSubscriptionGet((id) =>
+      id === "sub_r8_legit"
+        ? jsonResponse({
+            id: "sub_r8_legit",
+            customer: "cus_r8_legit",
+            status: "active",
+            current_period_end: Math.floor(t0 / 1000) + 30 * 86_400,
+            cancel_at_period_end: false,
+            metadata: { userId: "r8-legit" },
+          })
+        : null,
+    );
+    const before = subscriptionRow("r8-legit")!;
+    const event = await applyStripeEvent({
+      id: "evt_r8_legit_unpaid",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 100,
+      data: {
+        object: {
+          id: "cs_r8_new_unpaid",
+          subscription: "sub_r8_legit",
+          customer: "cus_r8_legit",
+          metadata: { userId: "r8-legit" },
+          payment_status: "unpaid",
+        },
+      },
+    });
+    assert.equal(event.handled, true);
+    const after = subscriptionRow("r8-legit")!;
+    assert.equal(after.status, "active");
+    assert.equal(after.provider_subscription_id, "sub_r8_legit");
+    assert.equal(after.state_version, before.state_version);
+    assert.equal(after.provider_customer_id, "cus_r8_legit");
+    assert.equal(attemptRows("r8-legit").length, 0);
+    assert.equal(outboxCount(), 0);
+    console.log(
+      `MESSUNG r8-legit: abo=${after.status} bindung=${after.provider_subscription_id} version=${after.state_version} mails=${outboxCount()}`,
+    );
+  });
+});
+
+await check("R8/R7-02-C: no_payment_required bleibt als zulässiger Fall ohne Zahlungspflicht erhalten", async () => {
+  seedUser("r8-nopay");
+  const provider = createProvider();
+  const t0 = Date.UTC(2027, 0, 1, 14, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r8-nopay",
+      email: "r8-nopay@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    provider.markCompleted("cs_1", "no_payment_required");
+    provider.setOnSubscriptionGet((id) =>
+      id === "sub_r8_nopay"
+        ? jsonResponse({
+            id: "sub_r8_nopay",
+            customer: "cus_r8_nopay",
+            status: "active",
+            current_period_end: Math.floor(t0 / 1000) + 30 * 86_400,
+            cancel_at_period_end: false,
+            metadata: { userId: "r8-nopay" },
+          })
+        : null,
+    );
+    const event = await applyStripeEvent({
+      id: "evt_r8_nopay",
+      type: "checkout.session.completed",
+      created: Math.floor(t0 / 1000) + 100,
+      data: {
+        object: {
+          id: "cs_1",
+          subscription: "sub_r8_nopay",
+          customer: "cus_r8_nopay",
+          metadata: { userId: "r8-nopay" },
+          payment_status: "no_payment_required",
+        },
+      },
+    });
+    assert.equal(event.handled, true);
+    assert.equal(event.status, "active");
+    const sub = subscriptionRow("r8-nopay")!;
+    assert.equal(sub.status, "active");
+    assert.equal(sub.provider_subscription_id, "sub_r8_nopay");
+    const rows = attemptRows("r8-nopay");
+    assert.equal(rows[0].status, "completed");
+    assert.equal(outboxCount(), 1);
+    console.log(
+      `MESSUNG r8-nopay: abo=${sub.status} vorgang=${rows[0].status} mails=${outboxCount()}`,
+    );
+  });
+});
+
+await check("R8/R7-03: laufende Lease bleibt geschützt; Übernahme markiert Legacy-Zeile vor 401 als versucht und hält Schlüssel/Sitzung stabil", async () => {
+  seedUser("r8-lease-takeover");
+  const provider = createProvider();
+  const t0 = Date.UTC(2027, 0, 1, 15, 0, 0);
+  const key = "checkout-attempt-att-r8-legacy";
+  const existing = provider.persistSession(
+    key,
+    new URLSearchParams({
+      "line_items[0][price]": "price_month_r5",
+      customer_email: "r8-lease-takeover@example.test",
+      client_reference_id: "r8-lease-takeover",
+      "metadata[userId]": "r8-lease-takeover",
+    }).toString(),
+  );
+  insertLegacyAttempt({
+    id: "att-r8-legacy",
+    userId: "r8-lease-takeover",
+    expiresAt: new Date(t0 + CHECKOUT_ATTEMPT_TTL_MS).toISOString(),
+    createdAt: new Date(t0).toISOString(),
+  });
+  run(
+    `UPDATE checkout_attempts SET claim_owner = 'r5-process', claim_expires_at = ? WHERE id = 'att-r8-legacy'`,
+    new Date(t0 + 15_000).toISOString(),
+  );
+  let rows = attemptRows("r8-lease-takeover");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].provider_attempts, 0);
+  assert.equal(rows[0].provider_result_unknown, 0);
+  assert.equal(rows[0].attempt_origin, "legacy");
+  await provider.withProvider(async () => {
+    const live = await createWebCheckout({
+      userId: "r8-lease-takeover",
+      email: "r8-lease-takeover@example.test",
+      locale: "de",
+      consentAcceptedAt: "2026-07-01T00:00:00.000Z",
+      consentVersion: "2026-01",
+      now: t0,
+    });
+    assert.equal(live.ok, false);
+    assert.equal(!live.ok && live.code, "in_progress");
+    assert.equal(provider.createKeys.length, 0, "laufende Lease bleibt geschützt");
+    rows = attemptRows("r8-lease-takeover");
+    assert.equal(rows[0].claim_owner, "r5-process");
+    assert.equal(rows[0].provider_attempts, 0);
+    assert.equal(rows[0].provider_result_unknown, 0);
+
+    let fail401 = true;
+    provider.setOnCreate(() => {
+      if (!fail401) return null;
+      fail401 = false;
+      return jsonResponse(
+        { error: { type: "invalid_request_error", code: "simulated_401", message: "Unauthorized vor Schlüsselabgleich" } },
+        401,
+      );
+    });
+    const failed = await createWebCheckout({
+      userId: "r8-lease-takeover",
+      email: "r8-lease-takeover@example.test",
+      locale: "de",
+      consentAcceptedAt: "2026-07-01T00:00:00.000Z",
+      consentVersion: "2026-01",
+      now: t0 + 20_000,
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(!failed.ok && failed.code, "provider_error");
+    rows = attemptRows("r8-lease-takeover");
+    assert.equal(rows.length, 1, "kein neuer Vorgang");
+    assert.equal(rows[0].status, "creating");
+    assert.ok(rows[0].provider_attempts >= 1, "Legacy-Null zählt nicht als Nichterstellung");
+    assert.equal(rows[0].provider_result_unknown, 1);
+    assert.equal(rows[0].provider_session_id, null);
+    assert.equal(rows[0].claim_owner, null);
+    assert.equal(provider.distinctKeys(), 1, "kein neuer Schlüssel");
+    assert.equal(provider.uniqueSessions(), 1, "keine zweite Sitzung");
+    assert.equal(rows[0].idempotency_key, key);
+
+    const retry = await createWebCheckout({
+      userId: "r8-lease-takeover",
+      email: "r8-lease-takeover@example.test",
+      locale: "de",
+      consentAcceptedAt: "2026-07-01T00:00:00.000Z",
+      consentVersion: "2026-01",
+      now: t0 + 21_000,
+    });
+    assert.equal(retry.ok, true);
+    assert.equal(retry.ok && retry.sessionId, existing.id);
+    assert.equal(retry.ok && retry.attemptId, "att-r8-legacy");
+    rows = attemptRows("r8-lease-takeover");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "ready");
+    assert.equal(rows[0].provider_session_id, existing.id);
+    assert.equal(rows[0].idempotency_key, key);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.createKeys.length, 2);
+    assert.equal(provider.createKeys[0], key);
+    assert.equal(provider.createKeys[1], key);
+
+    const next = await createWebCheckout({
+      userId: "r8-lease-takeover",
+      email: "r8-lease-takeover@example.test",
+      locale: "de",
+      consentAcceptedAt: "2026-07-01T00:00:00.000Z",
+      consentVersion: "2026-01",
+      now: t0 + CHECKOUT_ATTEMPT_TTL_MS + 1,
+    });
+    assert.equal(next.ok, true);
+    assert.equal(next.ok && next.sessionId, "cs_2");
+    rows = attemptRows("r8-lease-takeover");
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].status, "expired");
+    assert.equal(rows[0].close_reason, "ttl_elapsed");
+    assert.equal(rows[1].status, "ready");
+    assert.deepEqual(provider.expireCalls, [existing.id]);
+    assert.equal(provider.effectiveSessions(), 1);
+    console.log(
+      `MESSUNG r8-lease: live=in_progress 401=creating/unknown retry=${existing.id} schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} neu=${next.ok && next.sessionId}`,
+    );
+  });
+});
+
 const failed = results.filter((result) => !result.ok);
 console.log(`\n${results.length - failed.length}/${results.length} Prüfungen bestanden.`);
 if (failed.length > 0) {
