@@ -53,10 +53,44 @@ test("meldet ein environment ohne Namen", () => {
   assert.match(found[0].snippet, /environment: ohne Namen/);
 });
 
+test("meldet ein environment mit Inline-Kommentar als leer", () => {
+  const text = workflow(...job("    environment:   # offen"));
+  const found = findings(text);
+
+  assert.equal(found.length, 1);
+  assert.equal(found[0].reason, "environment-empty");
+  assert.equal(found[0].line, 6, "Zeile von environment");
+});
+
+test("meldet ein environment mit leerem Zeichenkettenwert", () => {
+  for (const raw of ['""', "''", '"   "']) {
+    const text = workflow(...job(`    environment: ${raw}`));
+
+    assert.deepEqual(reasons(text), ["environment-empty"], raw);
+  }
+});
+
 test("erkennt environment als Block mit name:", () => {
   const text = workflow(...job("    environment:", "      name: production", "      url: https://streaminghub.org"));
 
   assert.deepEqual(findings(text), []);
+});
+
+test("meldet leere oder kommentierte name-Werte im Block", () => {
+  for (const row of ["      name:", "      name:   # offen", '      name: ""']) {
+    const text = workflow(...job("    environment:", row));
+    const found = findings(text);
+
+    assert.equal(found.length, 1, row);
+    assert.equal(found[0].reason, "environment-empty", row);
+    assert.equal(found[0].line, 7, row);
+  }
+});
+
+test("laesst einen Wert mit nachgestelltem Kommentar stehen", () => {
+  const text = workflow(...job("    environment: production   # freigegeben"));
+
+  assert.deepEqual(reasons(text), []);
 });
 
 test("laesst einen Ausdruck als Umgebung stehen", () => {

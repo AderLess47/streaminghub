@@ -6,8 +6,10 @@
  *      `environment:`. An der Umgebung haengen Umgebungs-Secrets und Required
  *      Reviewer; ohne sie laeuft der Deploy an beidem vorbei und fehlt in der
  *      Deployment-Historie der Umgebung.
- *   2. Ein leerer Wert (`environment:` ohne `name:` darunter) ist ein Befund:
- *      der Job sieht aus, als haette er eine Umgebung, hat aber keine.
+ *   2. Ein leerer Wert ist ein Befund: `environment:` ohne `name:` darunter,
+ *      ein Inline-Kommentar direkt nach dem Doppelpunkt (`environment: # ...`)
+ *      oder ein leerer Zeichenkettenwert (`""`, `''`) bzw. ein leeres `name:`.
+ *      Der Job sieht sonst aus, als haette er eine Umgebung, hat aber keine.
  *   3. Welcher Name passt, bewertet die Regel nicht. Eine App-zu-Umgebung-
  *      Tabelle hier waere eine zweite Wahrheit neben fly.toml und koennte
  *      selbst falsch sein - dann segnet sie genau den Fehler ab, den sie
@@ -17,6 +19,11 @@
  * Andere `flyctl`-Aufrufe (secrets set, ssh) sind kein Deploy und werden nicht
  * bewertet. Ein Ausdruck als Wert (${{ inputs.environment }}) ist nicht
  * statisch pruefbar und zaehlt als gesetzt.
+ *
+ * Grenzen: Nur woertliche Aufrufe `flyctl deploy`/`fly deploy` in der
+ * Workflow-YAML werden erkannt, keine Deploys ueber Skripte oder Variablen.
+ * Der Parser erwartet Job-Kopf mit zwei und Job-Schluessel mit vier
+ * Leerzeichen; anders eingerueckte YAML wird nicht ausgewertet.
  *
  * Faelle: scripts/check-deploy-environment.test.mjs.
  */
@@ -36,7 +43,8 @@ const JOB_ENV_NAME = /^ {6}name:\s*(.*)$/;
 const DEPLOY_CALL = /(?:^|[\s;|&(])(?:flyctl|fly)\s+deploy\b/;
 
 function value(raw) {
-  return raw.replace(/\s+#.*$/, "").trim();
+  const withoutComment = raw.replace(/(?:^|\s)#.*$/, "").trim();
+  return /^(?:""|''|"[ \t]*"|'[ \t]*')$/.test(withoutComment) ? "" : withoutComment;
 }
 
 function jobBlocks(lines) {
