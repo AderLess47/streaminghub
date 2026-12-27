@@ -230,6 +230,16 @@ function migrateLocked(db: DatabaseSync) {
 
   // WP-01 R6: Additive Spalten für unbekannte Anbieterergebnisse, getrennte
   // Ablauf-Lease sowie faire, begrenzte Checkout-Recovery (R5-01/R5-02).
+  const r6CheckoutColumns = [
+    "provider_result_unknown",
+    "provider_attempts",
+    "expiry_claim_owner",
+    "expiry_claim_expires_at",
+    "next_attempt_at",
+    "auto_retry_exhausted",
+  ];
+  const checkoutColumnsBefore = tableColumns(db, "checkout_attempts");
+  const r6CheckoutColumnsAdded = r6CheckoutColumns.some((name) => !checkoutColumnsBefore.has(name));
   addColumn(db, "checkout_attempts", "provider_result_unknown", "INTEGER NOT NULL DEFAULT 0");
   addColumn(db, "checkout_attempts", "provider_attempts", "INTEGER NOT NULL DEFAULT 0");
   addColumn(db, "checkout_attempts", "expiry_claim_owner", "TEXT");
@@ -239,24 +249,36 @@ function migrateLocked(db: DatabaseSync) {
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_checkout_attempt_recovery ON checkout_attempts(status, next_attempt_at, expiry_claim_expires_at, created_at)",
   );
-  // Upgrade von R5: Jeder offene Vorgang ohne Sitzungs-ID kann trotz
-  // HTTP-Fehler, Antwortverlust oder Prozessabbruch eine Sitzung erzeugt
-  // haben. Er wird deshalb als versucht und unbekannt markiert und weiter mit
-  // demselben Schlüssel geklärt; er verschwindet nicht still als failed und
-  // wird nicht fälschlich als nie an den Anbieter gesendet abgeschlossen.
-  db.exec(
-    `UPDATE checkout_attempts
-     SET provider_attempts = 1
-     WHERE provider_attempts = 0
-       AND provider_session_id IS NULL
-       AND status IN ('creating', 'expiring')`,
+  // Upgrade von R5 bzw. Wiederupgrade nach Schema-Rückfall: Jeder offene
+  // Vorgang ohne Sitzungs-ID kann trotz HTTP-Fehler, Antwortverlust oder
+  // Prozessabbruch eine Sitzung erzeugt haben. Er wird deshalb als versucht
+  // und unbekannt markiert und weiter mit demselben Schlüssel geklärt; er
+  // verschwindet nicht still als failed und wird nicht fälschlich als nie an
+  // den Anbieter gesendet abgeschlossen. Der Marker verhindert, dass normale
+  // R6-Neustarts bereits laufende neue Vorgänge nachträglich umdeuten.
+  const r6CheckoutMarker = "wp01_checkout_recovery_v1";
+  const r6CheckoutMarkerApplied = Boolean(
+    db.prepare("SELECT 1 AS present FROM schema_migrations WHERE id = ?").get(r6CheckoutMarker),
   );
-  db.exec(
-    `UPDATE checkout_attempts
-     SET provider_result_unknown = 1
-     WHERE provider_session_id IS NULL
-       AND status IN ('creating', 'expiring')`,
-  );
+  if (!r6CheckoutMarkerApplied || r6CheckoutColumnsAdded) {
+    db.exec(
+      `UPDATE checkout_attempts
+       SET provider_attempts = 1
+       WHERE provider_attempts = 0
+         AND provider_session_id IS NULL
+         AND status IN ('creating', 'expiring')`,
+    );
+    db.exec(
+      `UPDATE checkout_attempts
+       SET provider_result_unknown = 1
+       WHERE provider_session_id IS NULL
+         AND status IN ('creating', 'expiring')`,
+    );
+    db.prepare("INSERT OR IGNORE INTO schema_migrations (id, applied_at) VALUES (?, ?)").run(
+      r6CheckoutMarker,
+      new Date().toISOString(),
+    );
+  }
 
   // WP-01 R5: Offene Checkout-Vorgänge beim Start abgleichen. Ein noch
   // gültiger Vorgang mit unverändertem Abo bleibt erhalten (Neustart setzt
