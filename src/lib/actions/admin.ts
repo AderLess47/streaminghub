@@ -11,13 +11,16 @@ import {
   setContactMessageStatus,
   type ContactMessageStatus,
 } from "@/lib/contact-messages";
-import { all, get, nowIso, run } from "@/lib/db";
+import { all, get, nowIso, run, transaction } from "@/lib/db";
 import { FEATURE_FLAGS } from "@/lib/flags";
+import { setMaintenanceMode } from "@/lib/maintenance";
 import { DEFAULT_TRIAL_DAYS } from "@/lib/trial";
 import { generateRecoveryCodes, generateTotpSecret, verifyTotp } from "@/lib/totp";
 import { resendMail, sendMail, ticketReplyMail } from "@/lib/mail";
+import { eventWatermark } from "@/lib/payments";
+import { previewAdminSubscriptionStatus } from "@/lib/subscription-status";
 import { cleanupOverLimitDevices } from "@/lib/device-cleanup";
-import { requireAdmin, requireStaff, getSessionUser } from "@/lib/session";
+import { requireAdmin, requireStaff, getSessionActor, isMfaPending } from "@/lib/session";
 import { m3uPlaylistSchema } from "@/lib/validation";
 
 export type MfaState = {
@@ -25,18 +28,6 @@ export type MfaState = {
   message: string;
   recoveryCodes?: string[];
 } | null;
-
-export type CustomerSearchRow = {
-  id: string;
-  email: string;
-  displayName: string;
-  role: string;
-  verified: boolean;
-  devices: number;
-  subscriptionStatus: string;
-  created: string;
-  disabled: boolean;
-};
 
 const ROLE_VALUES = ["customer", "support", "admin"] as const;
 type RoleValue = (typeof ROLE_VALUES)[number];
@@ -51,55 +42,6 @@ function withOk(formData: FormData, fallback: string, ok: string) {
   const target = new URL(adminPath(formData, fallback), "https://streaminghub.invalid");
   target.searchParams.set("ok", ok);
   return `${target.pathname}${target.search}`;
-}
-
-/**
- * Sucht Konten, die in der geladenen Liste nicht enthalten sind. Die Kundentabelle
- * filtert im Browser; sobald mehr Konten existieren als geladen werden, fehlten
- * ältere Treffer ohne diesen Weg.
- */
-export async function searchCustomersAction(query: string): Promise<CustomerSearchRow[]> {
-  const staff = await requireStaff();
-  const needle = query.trim().slice(0, 80);
-  if (needle.length < 2) return [];
-
-  const like = `%${needle}%`;
-  const rows = all<{
-    id: string;
-    email: string;
-    display_name: string;
-    role: string;
-    email_verified: number;
-    created_at: string;
-    disabled_at: string | null;
-    devices: number;
-    subscription_status: string;
-  }>(
-    `SELECT u.id, u.email, u.display_name, u.role, u.email_verified, u.created_at, u.disabled_at,
-       (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id AND d.status = 'active') AS devices,
-       COALESCE((SELECT s.status FROM subscriptions s WHERE s.user_id = u.id), 'none') AS subscription_status
-     FROM users u
-     WHERE u.email LIKE ? OR u.display_name LIKE ?
-     ORDER BY u.created_at DESC LIMIT 100`,
-    like,
-    like,
-  );
-
-  const dateFormat = new Intl.DateTimeFormat(staff.locale === "de" ? "de-DE" : "en-GB", {
-    dateStyle: "short",
-  });
-
-  return rows.map((row) => ({
-    id: row.id,
-    email: row.email,
-    displayName: row.display_name,
-    role: row.role,
-    verified: Boolean(row.email_verified),
-    devices: row.devices,
-    subscriptionStatus: row.subscription_status,
-    created: dateFormat.format(new Date(row.created_at)),
-    disabled: Boolean(row.disabled_at),
-  }));
 }
 
 function fail(message: string): never {
@@ -131,7 +73,16 @@ export async function updateCustomerRoleAction(formData: FormData) {
     if (admins <= 1) fail("Der letzte Administrator kann seine Rolle nicht verlieren.");
   }
 
-  run(`UPDATE users SET role = ?, updated_at = ? WHERE id = ?`, role, nowIso(), userId);
+  transaction(() => {
+    run(
+      `UPDATE users SET role = ?, credential_version = credential_version + 1, updated_at = ? WHERE id = ?`,
+      role,
+      nowIso(),
+      userId,
+    );
+    // Rollenwechsel widerruft alle bestehenden Sitzungen des Kontos.
+    run(`DELETE FROM sessions WHERE user_id = ?`, userId);
+  });
   logAudit({
     action: "admin.role_changed",
     actorId: admin.id,
@@ -153,13 +104,15 @@ export async function toggleCustomerDisabledAction(formData: FormData) {
   const target = get<{ email: string }>(`SELECT email FROM users WHERE id = ?`, userId);
   if (!target) return;
 
-  run(
-    `UPDATE users SET disabled_at = ?, updated_at = ? WHERE id = ?`,
-    disable ? nowIso() : null,
-    nowIso(),
-    userId,
-  );
-  if (disable) run(`DELETE FROM sessions WHERE user_id = ?`, userId);
+  transaction(() => {
+    run(
+      `UPDATE users SET disabled_at = ?, credential_version = credential_version + 1, updated_at = ? WHERE id = ?`,
+      disable ? nowIso() : null,
+      nowIso(),
+      userId,
+    );
+    if (disable) run(`DELETE FROM sessions WHERE user_id = ?`, userId);
+  });
 
   logAudit({
     action: disable ? "admin.customer_disabled" : "admin.customer_enabled",
@@ -176,7 +129,16 @@ export async function toggleCustomerDisabledAction(formData: FormData) {
 export async function resetCustomerMfaAction(formData: FormData) {
   const admin = await requireAdmin();
   const userId = String(formData.get("userId") ?? "");
-  run(`DELETE FROM mfa_secrets WHERE user_id = ?`, userId);
+  transaction(() => {
+    run(`DELETE FROM mfa_secrets WHERE user_id = ?`, userId);
+    run(
+      `UPDATE users SET credential_version = credential_version + 1, updated_at = ? WHERE id = ?`,
+      nowIso(),
+      userId,
+    );
+    // Faktorwechsel widerruft alle bestehenden Sitzungen des Kontos.
+    run(`DELETE FROM sessions WHERE user_id = ?`, userId);
+  });
   logAudit({
     action: "admin.mfa_reset",
     actorId: admin.id,
@@ -340,15 +302,32 @@ export async function setSubscriptionStatusAction(formData: FormData) {
   const allowed = ["none", "pending", "active", "past_due", "canceled", "incomplete"];
   if (!allowed.includes(status)) return;
 
-  const existing = get<{ id: string; status: string }>(
-    `SELECT id, status FROM subscriptions WHERE user_id = ?`,
+  const existing = get<{
+    id: string;
+    status: string;
+    channel: string;
+    provider: string;
+    current_period_end: string | null;
+  }>(
+    `SELECT id, status, channel, provider, current_period_end FROM subscriptions WHERE user_id = ?`,
     userId,
   );
   if (!existing) return;
 
+  // Beim Aktivieren ohne gültige laufende Periode (fehlend, abgelaufen oder
+  // unlesbar) wird eine Laufzeit von 30 Tagen ab jetzt gewährt – für Web- wie
+  // Store-Abos. Ohne diesen Schritt meldet effectiveStatus() sofort wieder
+  // "canceled". Die Bestätigung und die Erfolgsmeldung nennen die Wirkung.
+  const now = Date.now();
+  const preview = previewAdminSubscriptionStatus(status, existing.current_period_end, now);
+  const periodEnd = preview.periodEnd;
+
   run(
-    `UPDATE subscriptions SET status = ?, updated_at = ? WHERE user_id = ?`,
+    `UPDATE subscriptions SET status = ?, current_period_end = ?, event_watermark = ?,
+       state_version = state_version + 1, updated_at = ? WHERE user_id = ?`,
     status,
+    periodEnd,
+    eventWatermark(now),
     nowIso(),
     userId,
   );
@@ -358,10 +337,24 @@ export async function setSubscriptionStatusAction(formData: FormData) {
     actorEmail: staff.email,
     targetType: "subscription",
     targetId: userId,
-    meta: { from: existing.status, to: status },
+    meta: {
+      from: existing.status,
+      to: status,
+      periodEnd,
+      channel: existing.channel,
+      provider: existing.provider,
+      grantDays: preview.grants30Days ? 30 : null,
+      grantedUntil: preview.grantedUntil,
+    },
   });
   revalidatePath("/admin/subscriptions");
-  redirect(`${adminPath(formData, "/admin/subscriptions")}?ok=status`);
+  const target = new URL(adminPath(formData, "/admin/subscriptions"), "https://streaminghub.invalid");
+  target.searchParams.set("ok", "status");
+  if (preview.grants30Days && preview.grantedUntil) {
+    target.searchParams.set("grant", "30");
+    target.searchParams.set("until", preview.grantedUntil);
+  }
+  redirect(`${target.pathname}${target.search}`);
 }
 
 export async function blockPairingCodeAction(formData: FormData) {
@@ -635,11 +628,34 @@ export async function deleteFaqAction(formData: FormData) {
   redirect("/admin/content?ok=deleted");
 }
 
+/**
+ * Öffentliche Website auf die Wartungsseite schalten. Dashboard, Admin,
+ * Statusseite und API bleiben erreichbar, damit Support und Betrieb arbeiten
+ * können.
+ */
+export async function setMaintenanceModeAction(formData: FormData) {
+  const admin = await requireAdmin();
+  const enabled = String(formData.get("enabled") ?? "") === "1";
+  setMaintenanceMode(enabled);
+  logAudit({
+    action: enabled ? "admin.maintenance_enabled" : "admin.maintenance_disabled",
+    actorId: admin.id,
+    actorEmail: admin.email,
+    targetType: "settings",
+    targetId: "maintenance_mode",
+  });
+  revalidatePath("/", "layout");
+  revalidatePath("/status");
+  redirect(`/admin/content?ok=${enabled ? "maintenance-on" : "maintenance-off"}`);
+}
+
 /* ------------------------------ MFA enrollment ----------------------------- */
 
 export async function startMfaSetupAction() {
-  const user = await getSessionUser();
-  if (!user || (user.role !== "admin" && user.role !== "support")) {
+  const user = await getSessionActor();
+  if (!user) redirect("/login?next=/admin");
+  if (isMfaPending(user)) redirect("/admin/login?step=mfa");
+  if (user.role !== "admin" && user.role !== "support") {
     redirect("/dashboard?error=forbidden");
   }
   const existing = get<{ confirmed_at: string | null }>(
@@ -660,8 +676,11 @@ export async function startMfaSetupAction() {
 }
 
 export async function confirmMfaSetupAction(_prev: MfaState, formData: FormData): Promise<MfaState> {
-  const user = await getSessionUser();
-  if (!user || (user.role !== "admin" && user.role !== "support")) {
+  const user = await getSessionActor();
+  if (!user || isMfaPending(user)) {
+    return { ok: false, message: "Nicht berechtigt." };
+  }
+  if (user.role !== "admin" && user.role !== "support") {
     return { ok: false, message: "Nicht berechtigt." };
   }
   const code = String(formData.get("code") ?? "").trim();
@@ -678,12 +697,21 @@ export async function confirmMfaSetupAction(_prev: MfaState, formData: FormData)
   }
 
   const recoveryCodes = generateRecoveryCodes();
-  run(
-    `UPDATE mfa_secrets SET confirmed_at = ?, recovery_codes = ? WHERE user_id = ?`,
-    nowIso(),
-    JSON.stringify(recoveryCodes),
-    user.id,
-  );
+  transaction(() => {
+    run(
+      `UPDATE mfa_secrets SET confirmed_at = ?, recovery_codes = ? WHERE user_id = ?`,
+      nowIso(),
+      JSON.stringify(recoveryCodes),
+      user.id,
+    );
+    // Faktorwechsel: alle alten Sitzungen verfallen, auch die aktuelle.
+    run(
+      `UPDATE users SET credential_version = credential_version + 1, updated_at = ? WHERE id = ?`,
+      nowIso(),
+      user.id,
+    );
+    run(`DELETE FROM sessions WHERE user_id = ?`, user.id);
+  });
   logAudit({ action: "admin.mfa_enabled", actorId: user.id, actorEmail: user.email });
   revalidatePath("/admin/mfa");
   return { ok: true, message: "MFA ist aktiv.", recoveryCodes };

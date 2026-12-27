@@ -167,8 +167,12 @@ seedUser("kunde-1", "store@example.test");
 seedUser("kunde-2", "ohne-abo@example.test");
 seedUser("kunde-3", "web@example.test");
 seedUser("admin-1", "admin@example.test", "admin");
-seedSubscription("sub-apple", "kunde-1", "apple", "2026-12-01T00:00:00.000Z");
-seedSubscription("sub-web", "kunde-3", "web", "2026-12-15T00:00:00.000Z");
+// Laufzeitabhängige Fristen in der Zukunft: feste Kalenderdaten wären nach
+// ihrem Ablauf abgelaufen und der Test würde ohne Codeänderung rot.
+const APPLE_PERIOD_END = new Date(Date.now() + 10 * 86_400_000).toISOString();
+const WEB_PERIOD_END = new Date(Date.now() + 24 * 86_400_000).toISOString();
+seedSubscription("sub-apple", "kunde-1", "apple", APPLE_PERIOD_END);
+seedSubscription("sub-web", "kunde-3", "web", WEB_PERIOD_END);
 
 let withdrawalReference = "";
 
@@ -281,7 +285,7 @@ await check("Kuendigung eines Store-Abos wird belegt", async () => {
   const record = findContractRequest(body.reference);
   assert.equal(record?.status, "store_channel");
   assert.equal(record?.channel, "apple");
-  assert.equal(record?.effectiveAt, "2026-12-01T00:00:00.000Z");
+  assert.equal(record?.effectiveAt, APPLE_PERIOD_END);
 
   const sent = mails();
   assert.equal(sent.length, 2);
@@ -342,6 +346,51 @@ await check("Widerruf ist pro Stunde begrenzt", async () => {
       "das Fenster muss eine Stunde sein",
     );
   });
+});
+
+await check("Kuendigung an der Periodengrenze (vor, exakt, nach Ablauf)", async () => {
+  const { effectiveStatus, getSubscription } = await import("@/lib/payments");
+  seedUser("kunde-grenze", "grenze@example.test");
+  // Fester Zeitpunkt, Uhr wird fuer jeden Fall exakt eingefroren.
+  const periodEnd = Date.UTC(2031, 0, 15, 12, 0, 0);
+  const periodEndIso = new Date(periodEnd).toISOString();
+  seedSubscription("sub-grenze", "kunde-grenze", "apple", periodEndIso);
+  const subscription = getSubscription("kunde-grenze");
+  assert.ok(subscription);
+
+  const cases: {
+    label: string;
+    now: number;
+    active: boolean;
+    ip: string;
+  }[] = [
+    { label: "1 ms vor Periodenende", now: periodEnd - 1, active: true, ip: "198.51.100.101" },
+    { label: "exakt Periodenende", now: periodEnd, active: true, ip: "198.51.100.102" },
+    { label: "1 ms nach Periodenende", now: periodEnd + 1, active: false, ip: "198.51.100.103" },
+  ];
+
+  for (const testCase of cases) {
+    await withFrozenNow(testCase.now, async () => {
+      assert.equal(
+        effectiveStatus(subscription),
+        testCase.active ? "active" : "canceled",
+        testCase.label,
+      );
+      const response = await cancellation(
+        post("/api/cancellation", cancellationBody("grenze@example.test", testCase.ip)),
+      );
+      assert.equal(response.status, 200, testCase.label);
+      const body = (await response.json()) as { ok: boolean; reference: string };
+      const record = findContractRequest(body.reference);
+      if (testCase.active) {
+        assert.equal(record?.status, "store_channel", testCase.label);
+        assert.equal(record?.effectiveAt, periodEndIso, testCase.label);
+      } else {
+        assert.equal(record?.status, "no_subscription", testCase.label);
+        assert.equal(record?.effectiveAt, null, testCase.label);
+      }
+    });
+  }
 });
 
 await check("Admin setzt den Erledigt-Vermerk mit Audit", async () => {

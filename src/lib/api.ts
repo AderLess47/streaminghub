@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
 import { ZodError, type ZodTypeAny, type output } from "zod";
+import { BODY_LIMITS, BodyReadError, readBodyText, type BodyLimitOptions } from "./http-limits";
+
+export { isSameOrigin } from "./request-origin";
+export { clientIp } from "./client-ip";
 
 export type ApiErrorCode =
   | "invalid_request"
@@ -41,31 +45,48 @@ export function apiError(
   return json({ error: { code, message, ...extra } }, { status: statusByCode[code] });
 }
 
-export { clientIp } from "./client-ip";
-
-/**
- * Defends state-changing API calls against cross-site requests. Browsers send
- * Origin on POST; non-browser clients (the StreamingHub app) send no Origin and
- * are protected by bearer tokens instead of cookies.
- */
-export function isSameOrigin(request: Request): boolean {
-  const origin = request.headers.get("origin");
-  const host = request.headers.get("host");
-  if (!origin) return true;
-  if (!host) return false;
-  try {
-    return new URL(origin).host === host;
-  } catch {
-    return false;
+function bodyErrorMessage(error: BodyReadError): string {
+  switch (error.kind) {
+    case "too_large":
+      return "Die Anfrage ist zu groß.";
+    case "timeout":
+      return "Die Anfrage hat zu lange gedauert.";
+    case "invalid_length":
+      return "Ungültige Länge der Anfrage.";
+    default:
+      return "Ungültiger JSON-Body.";
   }
 }
 
-export async function parseBody<S extends ZodTypeAny>(request: Request, schema: S): Promise<
+export async function parseBody<S extends ZodTypeAny>(
+  request: Request,
+  schema: S,
+  options: BodyLimitOptions = {},
+): Promise<
   { ok: true; data: output<S> } | { ok: false; response: NextResponse }
 > {
+  let payload: string;
+  try {
+    payload = await readBodyText(request, {
+      maxBytes: options.maxBytes ?? BODY_LIMITS.JSON_DEFAULT.maxBytes,
+      timeoutMs: options.timeoutMs ?? BODY_LIMITS.JSON_DEFAULT.timeoutMs,
+    });
+  } catch (error) {
+    if (error instanceof BodyReadError) {
+      return {
+        ok: false,
+        response: apiError("invalid_request", bodyErrorMessage(error)),
+      };
+    }
+    return {
+      ok: false,
+      response: apiError("invalid_request", "Ungültiger JSON-Body."),
+    };
+  }
+
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = JSON.parse(payload);
   } catch {
     return { ok: false, response: apiError("invalid_request", "Ungültiger JSON-Body.") };
   }

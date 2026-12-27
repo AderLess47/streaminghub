@@ -144,6 +144,11 @@ test("base schema creates no index on a column that migrate() adds", () => {
   }
 });
 
+test("SCHEMA_SQL enthält keine verbindungsbezogenen PRAGMAs (R3-04)", () => {
+  const sql = schemaSql();
+  assert.doesNotMatch(sql, /PRAGMA\s+(journal_mode|foreign_keys|busy_timeout)/i);
+});
+
 test("migrate() still adds the device column and its index", () => {
   assert.match(
     migrationSource,

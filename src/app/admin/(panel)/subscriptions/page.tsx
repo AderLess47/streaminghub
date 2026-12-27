@@ -1,16 +1,42 @@
+import { SubscriptionStatusForm } from "@/components/admin/subscription-status-form";
+import { Pager } from "@/components/pager";
 import { ScrollRegion } from "@/components/scroll-region";
-import { FormStatus } from "@/components/form-status";
-import { Badge, PageHeader } from "@/components/ui";
+import { Alert, Badge, PageHeader } from "@/components/ui";
 import { getI18n } from "@/i18n";
-import { setSubscriptionStatusAction } from "@/lib/actions/admin";
-import { all } from "@/lib/db";
+import { all, get } from "@/lib/db";
+import { parsePage } from "@/lib/pagination";
 import { requireStaff } from "@/lib/session";
+import { previewAdminSubscriptionStatus } from "@/lib/subscription-status";
 
 export const dynamic = "force-dynamic";
 
-export default async function AdminSubscriptionsPage() {
+export default async function AdminSubscriptionsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ page?: string; ok?: string; grant?: string; until?: string }>;
+}) {
   await requireStaff();
   const { t, locale } = await getI18n();
+  const params = await searchParams;
+  const total = get<{ c: number }>(`SELECT COUNT(*) AS c FROM subscriptions`)?.c ?? 0;
+  const page = parsePage(params.page, total);
+  const now = Date.now();
+  const messageDate = new Intl.DateTimeFormat(locale === "de" ? "de-DE" : "en-GB", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "Europe/Berlin",
+  });
+  const untilParam = params.until ? new Date(params.until) : null;
+  const grantedUntilLabel =
+    params.ok === "status" && params.grant === "30" && untilParam && Number.isFinite(untilParam.getTime())
+      ? messageDate.format(untilParam)
+      : null;
+  const statusMessage =
+    params.ok === "status"
+      ? grantedUntilLabel
+        ? t.admin.subscriptions.statusUpdatedGranted.replace("{until}", grantedUntilLabel)
+        : t.admin.subscriptions.statusUpdated
+      : null;
 
   const rows = all<{
     user_id: string;
@@ -23,7 +49,9 @@ export default async function AdminSubscriptionsPage() {
   }>(
     `SELECT s.user_id, u.email, s.status, s.channel, s.provider, s.current_period_end, s.updated_at
      FROM subscriptions s JOIN users u ON u.id = s.user_id
-     ORDER BY s.updated_at DESC LIMIT 200`,
+     ORDER BY s.updated_at DESC LIMIT ? OFFSET ?`,
+    page.pageSize,
+    page.offset,
   );
 
   const dateFormat = new Intl.DateTimeFormat(locale === "de" ? "de-DE" : "en-GB", { dateStyle: "short" });
@@ -31,6 +59,13 @@ export default async function AdminSubscriptionsPage() {
   return (
     <div className="grid gap-5">
       <PageHeader eyebrow={t.admin.nav.subscriptions} title={t.admin.subscriptions.title} description={t.admin.subscriptions.note} />
+
+      {statusMessage ? (
+        <Alert tone="success" id="subscriptions-flash" autoFocus>
+          {statusMessage}
+        </Alert>
+      ) : null}
+      <p className="text-[0.68rem] leading-relaxed text-muted">{t.admin.subscriptions.grantNote}</p>
 
       <ScrollRegion label={t.admin.subscriptions.title} className="card hidden overflow-x-auto xl:block">
         <table className="data-table">
@@ -47,7 +82,13 @@ export default async function AdminSubscriptionsPage() {
             </tr>
           </thead>
           <tbody>
-            {rows.map((row) => (
+            {rows.map((row) => {
+              const preview = previewAdminSubscriptionStatus(
+                "active",
+                row.current_period_end,
+                now,
+              );
+              return (
               <tr key={row.user_id}>
                 <td className="max-w-[13rem] truncate text-xs" title={row.email}>
                   {row.email}
@@ -60,34 +101,35 @@ export default async function AdminSubscriptionsPage() {
                 <td className="whitespace-nowrap text-xs">{row.current_period_end ? dateFormat.format(new Date(row.current_period_end)) : "—"}</td>
                 <td className="whitespace-nowrap text-xs">{dateFormat.format(new Date(row.updated_at))}</td>
                 <td>
-                  <form action={setSubscriptionStatusAction} className="flex items-center gap-1.5">
-                    <input type="hidden" name="userId" value={row.user_id} />
-                    <input type="hidden" name="returnTo" value="/admin/subscriptions" />
-                    <select
-                      name="status"
-                      defaultValue={row.status}
-                      className="field !w-auto !py-1 !text-xs"
-                      aria-label={`${t.admin.subscriptions.setStatus}: ${row.email}`}
-                    >
-                      {["none", "pending", "active", "past_due", "canceled", "incomplete"].map((status) => (
-                        <option key={status} value={status}>
-                          {status}
-                        </option>
-                      ))}
-                    </select>
-                    <FormStatus label={t.ui.saving} />
-                    <button
-                      type="submit"
-                      className="btn btn-ghost btn-sm !min-w-11 !px-2"
-                      title={t.ui.save}
-                      aria-label={t.ui.save}
-                    >
-                      <span aria-hidden="true">✓</span>
-                    </button>
-                  </form>
+                  <SubscriptionStatusForm
+                    userId={row.user_id}
+                    email={row.email}
+                    currentStatus={row.status}
+                    grantUntilLabel={
+                      preview.grants30Days && preview.grantedUntil
+                        ? messageDate.format(new Date(preview.grantedUntil))
+                        : null
+                    }
+                    keepUntilLabel={
+                      !preview.grants30Days && row.current_period_end
+                        ? messageDate.format(new Date(row.current_period_end))
+                        : null
+                    }
+                    labels={{
+                      setStatus: t.admin.subscriptions.setStatus,
+                      save: t.ui.save,
+                      saving: t.ui.saving,
+                      confirmStatus: t.admin.subscriptions.confirmStatus,
+                      confirmActiveGrant: t.admin.subscriptions.confirmActiveGrant,
+                      confirmActiveKeep: t.admin.subscriptions.confirmActiveKeep,
+                      grantNote: t.admin.subscriptions.grantNote,
+                    }}
+                    compact
+                  />
                 </td>
               </tr>
-            ))}
+              );
+            })}
             {rows.length === 0 ? (
               <tr>
                 <td colSpan={7} className="py-6 text-center text-xs text-muted">
@@ -100,7 +142,9 @@ export default async function AdminSubscriptionsPage() {
       </ScrollRegion>
 
       <ul className="grid gap-3 md:grid-cols-2 xl:hidden">
-        {rows.map((row) => (
+        {rows.map((row) => {
+          const preview = previewAdminSubscriptionStatus("active", row.current_period_end, now);
+          return (
           <li key={row.user_id} className="card p-4">
             <div className="flex items-start justify-between gap-3">
               <p className="min-w-0 truncate text-xs text-slate-200">{row.email}</p>
@@ -132,37 +176,48 @@ export default async function AdminSubscriptionsPage() {
               </div>
             </dl>
 
-            <form action={setSubscriptionStatusAction} className="mt-3 flex items-center gap-2">
-              <input type="hidden" name="userId" value={row.user_id} />
-              <input type="hidden" name="returnTo" value="/admin/subscriptions" />
-              <select
-                name="status"
-                defaultValue={row.status}
-                className="field min-h-11 !w-auto flex-1 !text-xs"
-                aria-label={`${t.admin.subscriptions.setStatus}: ${row.email}`}
-              >
-                {["none", "pending", "active", "past_due", "canceled", "incomplete"].map((status) => (
-                  <option key={status} value={status}>
-                    {status}
-                  </option>
-                ))}
-              </select>
-              <FormStatus label={t.ui.saving} />
-              <button
-                type="submit"
-                className="btn btn-ghost btn-sm !min-w-11 !px-2"
-                title={t.ui.save}
-                aria-label={t.ui.save}
-              >
-                <span aria-hidden="true">✓</span>
-              </button>
-            </form>
+            <SubscriptionStatusForm
+              userId={row.user_id}
+              email={row.email}
+              currentStatus={row.status}
+              grantUntilLabel={
+                preview.grants30Days && preview.grantedUntil
+                  ? messageDate.format(new Date(preview.grantedUntil))
+                  : null
+              }
+              keepUntilLabel={
+                !preview.grants30Days && row.current_period_end
+                  ? messageDate.format(new Date(row.current_period_end))
+                  : null
+              }
+              labels={{
+                setStatus: t.admin.subscriptions.setStatus,
+                save: t.ui.save,
+                saving: t.ui.saving,
+                confirmStatus: t.admin.subscriptions.confirmStatus,
+                confirmActiveGrant: t.admin.subscriptions.confirmActiveGrant,
+                confirmActiveKeep: t.admin.subscriptions.confirmActiveKeep,
+                grantNote: t.admin.subscriptions.grantNote,
+              }}
+            />
           </li>
-        ))}
+          );
+        })}
         {rows.length === 0 ? (
           <li className="card p-6 text-center text-xs text-muted">{t.admin.subscriptions.empty}</li>
         ) : null}
       </ul>
+
+      <Pager
+        basePath="/admin/subscriptions"
+        params={{}}
+        page={page.page}
+        pages={page.pages}
+        total={page.total}
+        previousLabel={t.ui.previous}
+        nextLabel={t.ui.next}
+        pageLabel={t.ui.pageOf}
+      />
     </div>
   );
 }

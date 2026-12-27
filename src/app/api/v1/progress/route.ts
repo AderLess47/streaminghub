@@ -1,6 +1,7 @@
-import { apiError, clientIp, json, tooManyRequests } from "@/lib/api";
+import { apiError, json, tooManyRequests } from "@/lib/api";
 import { all, get, nowIso, run } from "@/lib/db";
 import { verifyDeviceToken } from "@/lib/device-auth";
+import { BODY_LIMITS, BodyReadError, readBodyText } from "@/lib/http-limits";
 import { getEntitlements } from "@/lib/entitlements";
 import { rateLimit, rateLimitKey } from "@/lib/rate-limit";
 import {
@@ -87,8 +88,12 @@ export async function PUT(request: Request) {
 
   let raw: unknown;
   try {
-    raw = await request.json();
-  } catch {
+    const payload = await readBodyText(request, BODY_LIMITS.JSON_SMALL);
+    raw = JSON.parse(payload);
+  } catch (error) {
+    if (error instanceof BodyReadError && error.kind === "too_large") {
+      return apiError("invalid_request", "Die Anfrage ist zu groß.");
+    }
     return apiError("invalid_request", "Die Anfrage war kein gültiges JSON.");
   }
 

@@ -1,5 +1,6 @@
 import { json } from "@/lib/api";
 import { env, isBillingConfigured } from "@/lib/env";
+import { BODY_LIMITS, BodyReadError, readBodyText } from "@/lib/http-limits";
 import { applyStripeEvent, verifyStripeSignature } from "@/lib/payments";
 
 export const runtime = "nodejs";
@@ -16,7 +17,18 @@ export async function POST(request: Request) {
     );
   }
 
-  const payload = await request.text();
+  let payload: string;
+  try {
+    // Rohe Bytes einmal lesen und verlustfrei als UTF-8 dekodieren, damit die
+    // Signatur über exakt den gesendeten Inhalt geprüft wird.
+    payload = await readBodyText(request, BODY_LIMITS.WEBHOOK_STRIPE);
+  } catch (error) {
+    const message =
+      error instanceof BodyReadError && error.kind === "too_large"
+        ? "Die Anfrage ist zu groß."
+        : "Ungültiger Body.";
+    return json({ error: { code: "invalid_request", message } }, { status: 400 });
+  }
   const signature = request.headers.get("stripe-signature");
   if (!verifyStripeSignature(payload, signature, env.billing.stripeWebhookSecret)) {
     return json({ error: { code: "invalid_signature", message: "Ungültige Signatur." } }, { status: 400 });

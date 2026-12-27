@@ -1,8 +1,14 @@
 import { z } from "zod";
 import { apiError, clientIp, isSameOrigin, json, parseBody, tooManyRequests } from "@/lib/api";
 import { logAudit } from "@/lib/audit";
-import { get, run } from "@/lib/db";
-import { getSessionUser, markSessionMfaVerified } from "@/lib/session";
+import { run } from "@/lib/db";
+import {
+  activateSessionGuarded,
+  currentSessionTokenHash,
+  getSessionActor,
+  readCredentialSnapshot,
+  StaleCredentialError,
+} from "@/lib/session";
 import { rateLimit, rateLimitKey } from "@/lib/rate-limit";
 import { verifyTotp } from "@/lib/totp";
 
@@ -13,45 +19,75 @@ const schema = z.object({ code: z.string().trim().min(6).max(20) });
 export async function POST(request: Request) {
   if (!isSameOrigin(request)) return apiError("forbidden", "Ungültige Herkunft der Anfrage.");
 
-  const user = await getSessionUser();
-  if (!user) return apiError("unauthorized", "Bitte melde dich erneut an.");
+  const actor = await getSessionActor();
+  if (!actor) return apiError("unauthorized", "Bitte melde dich erneut an.");
+  const tokenHash = await currentSessionTokenHash();
+  if (!tokenHash) return apiError("unauthorized", "Bitte melde dich erneut an.");
 
   const ip = clientIp(request);
-  const limit = rateLimit(rateLimitKey("mfa:user", user.id), 8, 600);
+  const limit = rateLimit(rateLimitKey("mfa:user", actor.id), 8, 600);
   if (!limit.allowed) return tooManyRequests(limit.retryAfterSeconds);
 
   const parsed = await parseBody(request, schema);
   if (!parsed.ok) return parsed.response;
 
-  const secret = get<{ secret: string; confirmed_at: string | null; recovery_codes: string }>(
-    `SELECT secret, confirmed_at, recovery_codes FROM mfa_secrets WHERE user_id = ?`,
-    user.id,
-  );
-  if (!secret?.confirmed_at) return apiError("invalid_request", "Für dieses Konto ist keine MFA eingerichtet.");
+  const snapshot = readCredentialSnapshot(actor.id);
+  if (!snapshot?.mfaConfirmed || !snapshot.mfaSecret) {
+    return apiError("invalid_request", "Für dieses Konto ist keine MFA eingerichtet.");
+  }
 
   const token = parsed.data.code.trim();
-  let valid = verifyTotp(secret.secret, token);
+  let valid = verifyTotp(snapshot.mfaSecret, token);
+  let recoveryCode: string | null = null;
 
   if (!valid) {
-    const codes = JSON.parse(secret.recovery_codes) as string[];
     const normalized = token.toUpperCase();
-    if (codes.includes(normalized)) {
-      run(
-        `UPDATE mfa_secrets SET recovery_codes = ? WHERE user_id = ?`,
-        JSON.stringify(codes.filter((code) => code !== normalized)),
-        user.id,
-      );
+    let codes: string[] = [];
+    try {
+      codes = JSON.parse(snapshot.mfaRecoveryCodes) as string[];
+    } catch {
+      codes = [];
+    }
+    if (Array.isArray(codes) && codes.includes(normalized)) {
+      recoveryCode = normalized;
       valid = true;
     }
   }
 
   if (!valid) {
-    logAudit({ action: "auth.mfa_failed", actorId: user.id, actorEmail: user.email, ip });
+    logAudit({ action: "auth.mfa_failed", actorId: snapshot.userId, actorEmail: actor.email, ip });
     return apiError("invalid_request", "Der Code ist ungültig.");
   }
 
-  await markSessionMfaVerified();
-  logAudit({ action: "auth.mfa_success", actorId: user.id, actorEmail: user.email, ip });
+  const expectedCodes = snapshot.mfaRecoveryCodes;
+  const activated = activateSessionGuarded({
+    tokenHash,
+    expected: snapshot,
+    beforeCommit:
+      recoveryCode === null
+        ? undefined
+        : () => {
+            const remaining = (JSON.parse(expectedCodes) as string[]).filter(
+              (candidate) => candidate !== recoveryCode,
+            );
+            const changed = run(
+              `UPDATE mfa_secrets SET recovery_codes = ? WHERE user_id = ? AND recovery_codes = ?`,
+              JSON.stringify(remaining),
+              snapshot.userId,
+              expectedCodes,
+            );
+            if (Number(changed.changes ?? 0) !== 1) throw new StaleCredentialError();
+          },
+  });
+  if (!activated.ok) {
+    logAudit({ action: "auth.mfa_failed", actorId: snapshot.userId, actorEmail: actor.email, ip });
+    return apiError("unauthorized", "Bitte melde dich erneut an.");
+  }
 
-  return json({ ok: true, redirectTo: user.role === "admin" || user.role === "support" ? "/admin" : "/dashboard" });
+  logAudit({ action: "auth.mfa_success", actorId: snapshot.userId, actorEmail: actor.email, ip });
+
+  return json({
+    ok: true,
+    redirectTo: snapshot.role === "admin" || snapshot.role === "support" ? "/admin" : "/dashboard",
+  });
 }

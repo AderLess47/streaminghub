@@ -6,17 +6,18 @@ import { AdminMfaForm } from "@/components/admin-mfa-form";
 import { LogoMark } from "@/components/logo";
 import { Alert } from "@/components/ui";
 import { getI18n } from "@/i18n";
-import { getSessionUser, isStaff } from "@/lib/session";
+import { getSessionActor, isMfaPending, isStaff } from "@/lib/session";
 
 export const metadata: Metadata = { title: "Administration – Anmeldung", robots: { index: false } };
 
 export default async function AdminLoginPage() {
   const { t } = await getI18n();
-  const user = await getSessionUser();
+  const user = await getSessionActor();
+  const pending = Boolean(user && isMfaPending(user));
 
-  if (user && isStaff(user.role)) {
+  if (user && !pending && isStaff(user.role)) {
     if (!user.mfaEnrolled) redirect("/admin/mfa");
-    if (user.mfaOk) redirect("/admin");
+    redirect("/admin");
   }
 
   return (
@@ -30,7 +31,7 @@ export default async function AdminLoginPage() {
         </div>
 
         <div className="card p-6">
-          {user && isStaff(user.role) && !user.mfaOk ? (
+          {pending ? (
             <AdminMfaForm
               labels={{
                 title: t.admin.login.mfaStep,

@@ -8,7 +8,7 @@ import { env } from "@/lib/env";
 import { isFeatureEnabled } from "@/lib/flags";
 import { createWebCheckout } from "@/lib/payments";
 import { rateLimit, rateLimitKey } from "@/lib/rate-limit";
-import { getSessionUser } from "@/lib/session";
+import { getFullyAuthenticatedUser } from "@/lib/session";
 
 export const runtime = "nodejs";
 
@@ -21,7 +21,7 @@ const schema = z.object({
 export async function POST(request: Request) {
   if (!isSameOrigin(request)) return apiError("forbidden", "Ungültige Herkunft der Anfrage.");
 
-  const user = await getSessionUser();
+  const user = await getFullyAuthenticatedUser();
   if (!user) return apiError("unauthorized", "Bitte melde dich an.");
 
   const ip = clientIp(request);
@@ -53,12 +53,6 @@ export async function POST(request: Request) {
   }
 
   const consentAcceptedAt = nowIso();
-  const consent = {
-    terms: true,
-    withdrawalLoss: true,
-    version: legalUpdatedLabel,
-    acceptedAt: consentAcceptedAt,
-  } as const;
 
   const outcome = await createWebCheckout({
     userId: user.id,
@@ -70,6 +64,18 @@ export async function POST(request: Request) {
     consentVersion: legalUpdatedLabel,
   });
 
+  // WP-01 R5: Bei einer Wiederholung gilt der gespeicherte Zustimmungsnachweis
+  // des laufenden Vorgangs. Das Audit protokolliert deshalb den tatsächlich
+  // verwendeten Nachweis, nicht den neu erzeugten Zeitpunkt der Anfrage.
+  const effectiveConsentAcceptedAt = outcome.consentAcceptedAt ?? consentAcceptedAt;
+  const effectiveConsentVersion = outcome.consentVersion ?? legalUpdatedLabel;
+  const auditConsent = {
+    terms: true,
+    withdrawalLoss: true,
+    version: effectiveConsentVersion,
+    acceptedAt: effectiveConsentAcceptedAt,
+  } as const;
+
   logAudit({
     action: "subscription.checkout_attempt",
     actorId: user.id,
@@ -80,7 +86,8 @@ export async function POST(request: Request) {
       code: outcome.ok ? null : outcome.code,
       coupon: couponId ? "conversion" : null,
       interval,
-      consent,
+      attemptId: outcome.attemptId ?? null,
+      consent: auditConsent,
     },
   });
 
