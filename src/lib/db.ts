@@ -228,6 +228,15 @@ function migrateLocked(db: DatabaseSync) {
 
   migratePaymentEventsLocked(db);
 
+  // WP-01 R5: Offene Checkout-Vorgänge beim Start abgleichen. Ein noch
+  // gültiger Vorgang mit unverändertem Abo bleibt erhalten (Neustart setzt
+  // ihn fort). Abgelaufene Vorgänge und Vorgänge, deren Abo sich ohne sie
+  // geändert hat (Webhook, Admin, Trial, Rollback/Altcode), werden sichtbar
+  // zur Anbieter-Ablaufbestätigung markiert und blockieren keine stillen
+  // Zweitzahlungen. Die eigentliche Anbieterabfrage erfolgt asynchron beim
+  // nächsten Checkout oder im Wiederanlauf.
+  reconcileCheckoutAttemptsLocked(db);
+
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_subscription_events_pending ON subscription_events(processed_at)",
   );
@@ -356,6 +365,33 @@ function migratePaymentEventsLocked(db: DatabaseSync) {
  * Benutzerzuordnung werden umklassifiziert; ein automatisch gesetztes
  * processed_at wird nicht gelöscht, sondern in legacy_processed_at gesichert.
  */
+function reconcileCheckoutAttemptsLocked(db: DatabaseSync) {
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE checkout_attempts
+     SET status = 'expiring',
+         close_reason = CASE
+           WHEN expires_at <= ? THEN COALESCE(close_reason, 'ttl_elapsed')
+           ELSE COALESCE(close_reason, 'subscription_changed')
+         END,
+         claim_owner = NULL,
+         claim_expires_at = NULL,
+         updated_at = ?
+     WHERE status IN ('creating', 'ready')
+       AND (
+         expires_at <= ?
+         OR EXISTS (
+           SELECT 1 FROM subscriptions s
+           WHERE s.user_id = checkout_attempts.user_id
+             AND (
+               s.state_version <> checkout_attempts.subscription_state_version
+               OR s.status IN ('active', 'past_due', 'canceled')
+             )
+         )
+       )`,
+  ).run(now, now, now);
+}
+
 function reconcileLegacyPaymentEventsLocked(db: DatabaseSync) {
   db.prepare(
     `UPDATE subscription_events

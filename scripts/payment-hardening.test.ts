@@ -51,6 +51,7 @@ const DAY = 86_400_000;
 
 function resetDb() {
   for (const table of [
+    "checkout_attempts",
     "outbox_emails",
     "subscription_invoice_states",
     "subscription_events",
@@ -2235,48 +2236,68 @@ await check("R3-02: verspätete Checkout-Erstellung nach Kündigung, Admin, Anbi
   }
 });
 
-await check("R3-02: zwei parallele Checkout-Erstellungen, einer gewinnt, der andere wird storniert", async () => {
+await check("R3-02/R5: zwei parallele Checkout-Erstellungen führen zu einem Vorgang; Verlierer storniert keine gültige Sitzung", async () => {
   seedUser("r3-02-parallel");
   let calls = 0;
+  let expireCalls = 0;
   const gates: Array<ReturnType<typeof deferred<Response>>> = [];
-  const expired: string[] = [];
+  const seenKeys: string[] = [];
+  const started = deferred<void>();
   await withFetch(
-    async (url) => {
+    async (url, init) => {
       if (url.endsWith("/v1/checkout/sessions")) {
         calls++;
+        const key = new Headers(init?.headers).get("idempotency-key") ?? "";
+        seenKeys.push(key);
         const gate = deferred<Response>();
         gates.push(gate);
+        started.resolve();
         return gate.promise;
       }
       if (url.includes("/v1/checkout/sessions/") && url.endsWith("/expire")) {
-        expired.push(decodeURIComponent(url.split("/v1/checkout/sessions/")[1].split("/expire")[0]));
+        expireCalls++;
         return jsonResponse({ status: "expired" });
       }
       throw new Error(`unerwarteter externer Aufruf: ${url}`);
     },
     async () => {
       const first = createWebCheckout({ userId: "r3-02-parallel", email: "p@example.test", locale: "de" });
-      const second = createWebCheckout({ userId: "r3-02-parallel", email: "p@example.test", locale: "de" });
-      while (gates.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
-      gates[0].resolve(await checkoutTestResponse("cs_first"));
-      gates[1].resolve(await checkoutTestResponse("cs_second"));
-      const outcomes = await Promise.all([first, second]);
-      const winners = outcomes.filter((outcome) => outcome.ok);
-      const losers = outcomes.filter((outcome) => !outcome.ok);
-      assert.equal(calls, 2, "beide Anfragen erreichen den Anbieter");
-      assert.equal(winners.length, 1, "genau ein Checkout-Link wird freigegeben");
-      assert.equal(losers.length, 1);
-      assert.equal(!losers[0].ok && losers[0].code, "stale");
-      assert.equal(expired.length, 1, "genau die Verlierer-Sitzung wird widerrufen");
-      if (winners[0].ok) {
-        assert.notEqual(expired[0], winners[0].sessionId, "Gewinner-Sitzung bleibt gültig");
-      }
+      await started.promise;
+      const second = await createWebCheckout({ userId: "r3-02-parallel", email: "p@example.test", locale: "de" });
+      assert.equal(second.ok, false, "paralleler Zweitaufruf liefert keinen zweiten Link");
+      assert.equal(!second.ok && second.code, "in_progress", "paralleler Zweitaufruf wird kontrolliert abgewiesen");
+      assert.equal(calls, 1, "nur der Lease-Eigentümer erreicht den Anbieter");
+      assert.equal(expireCalls, 0, "keine Sitzung wird abgebrochen");
+      assert.equal(gates.length, 1);
+      gates[0].resolve(await checkoutTestResponse("cs_parallel"));
+      const firstOutcome = await first;
+      assert.equal(firstOutcome.ok, true);
+      assert.equal(firstOutcome.ok && firstOutcome.url, "https://checkout.test/cs_parallel");
+      const third = await createWebCheckout({ userId: "r3-02-parallel", email: "p@example.test", locale: "de" });
+      assert.equal(third.ok, true, "serieller Retry setzt denselben Vorgang fort");
+      assert.equal(third.ok && third.url, "https://checkout.test/cs_parallel");
+      assert.equal(third.ok && third.sessionId, "cs_parallel");
+      assert.equal(calls, 1, "serieller Retry ruft den Anbieter nicht erneut");
+      assert.equal(expireCalls, 0);
+      assert.equal(seenKeys.length, 1);
+      assert.match(seenKeys[0], /^checkout-attempt-/);
       const row = stripeIdentityRow("r3-02-parallel")!;
       assert.equal(row.status, "pending");
       assert.equal(row.provider, "stripe");
       assert.equal(row.channel, "web");
       assert.equal(row.state_version, 1, "genau eine lokale Zustandsänderung");
       assert.equal(outboxCount(), 0);
+      const attempts = all<{
+        status: string;
+        idempotency_key: string;
+        provider_session_id: string | null;
+      }>(
+        `SELECT status, idempotency_key, provider_session_id FROM checkout_attempts
+         WHERE user_id = 'r3-02-parallel'`,
+      );
+      assert.equal(attempts.length, 1, "genau ein logischer Vorgang");
+      assert.equal(attempts[0].status, "ready");
+      assert.equal(attempts[0].provider_session_id, "cs_parallel");
     },
   );
 });

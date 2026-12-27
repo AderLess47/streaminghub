@@ -15,7 +15,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const workDir = mkdtempSync(path.join(tmpdir(), "streaminghub-payment-hardening-"));
 const fakes = path.join(repoRoot, "scripts", "fakes");
 
-function bundle(entry, outfile) {
+function bundle(entry, outfile, extraAliases = []) {
   const result = spawnSync(
     "npx",
     [
@@ -30,6 +30,7 @@ function bundle(entry, outfile) {
       `--alias:next/headers=${path.join(fakes, "next-headers.ts")}`,
       `--alias:next/navigation=${path.join(fakes, "next-navigation.ts")}`,
       `--alias:next/cache=${path.join(fakes, "next-cache.ts")}`,
+      ...extraAliases,
       `--alias:@=${path.join(repoRoot, "src")}`,
       `--outfile=${outfile}`,
       "--log-level=warning",
@@ -59,11 +60,20 @@ function runCase(bundlePath, databasePath, caseName) {
 
 try {
   const runtimeBundle = path.join(workDir, "payment-hardening.mjs");
+  const checkoutBundle = path.join(workDir, "checkout-attempt.mjs");
   const migrationBundle = path.join(workDir, "payment-migration.mjs");
   bundle("scripts/payment-hardening.test.ts", runtimeBundle);
+  // WP-01 R5: echte HTTP-Route; nur Session- und API-Helfer sind Test-Doubles.
+  bundle("scripts/checkout-attempt.test.ts", checkoutBundle, [
+    `--alias:@/lib/session=${path.join(fakes, "api.ts")}`,
+    `--alias:@/lib/api=${path.join(fakes, "api.ts")}`,
+  ]);
   bundle("scripts/payment-migration-cases.ts", migrationBundle);
 
   if (!runCase(runtimeBundle, path.join(workDir, "runtime.db"), null)) {
+    // Weiter zu den Migrationsfällen, damit der Bericht vollständig ist.
+  }
+  if (!runCase(checkoutBundle, path.join(workDir, "checkout-attempt.db"), null)) {
     // Weiter zu den Migrationsfällen, damit der Bericht vollständig ist.
   }
 
@@ -80,6 +90,12 @@ try {
   runCase(migrationBundle, path.join(workDir, "old-abort-insert.db"), "old-code-abort-insert");
   runCase(migrationBundle, path.join(workDir, "old-abort-effect.db"), "old-code-abort-effect");
   runCase(migrationBundle, path.join(workDir, "old-mail-effect.db"), "old-code-mail-effect");
+  // WP-01 R5: Schema-Upgrade, Rückfall eines Altstands und Wiederupgrade mit
+  // offenen Checkout-Vorgängen auf derselben temporären Datenbank.
+  const checkoutMigrationDb = path.join(workDir, "checkout-migration.db");
+  runCase(migrationBundle, checkoutMigrationDb, "checkout-upgrade");
+  runCase(migrationBundle, checkoutMigrationDb, "checkout-rollback");
+  runCase(migrationBundle, checkoutMigrationDb, "checkout-reopen");
 
   // Echter Mehrprozess-Erststart auf gemeinsamer synthetischer SQLite-Datei.
   const concurrentDb = path.join(workDir, "concurrent.db");
@@ -109,7 +125,8 @@ try {
   // R4/R3-04: gezielt synchronisierte Startpaare auf frischen Datenbanken.
   // Beide Prozesse warten bis zum selben Millisekunden-Zeitpunkt und starten
   // dann gleichzeitig; jeder Prozess prüft Marker, Spalten, Integrität und FK.
-  const SYNC_PAIRS = 10;
+  const configuredPairs = Number(process.env.WP01_SYNC_PAIRS ?? "");
+  const SYNC_PAIRS = Number.isFinite(configuredPairs) && configuredPairs > 0 ? Math.trunc(configuredPairs) : 100;
   let syncFailedPairs = 0;
   for (let index = 0; index < SYNC_PAIRS; index++) {
     const syncDb = path.join(workDir, `sync-${index}.db`);

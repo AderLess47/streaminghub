@@ -13,6 +13,14 @@ if (!databasePath) throw new Error("DATABASE_PATH fehlt");
 // R4/R3-04: Optionale gemeinsame Startzeit für synchronisierte Mehrprozess-
 // Prüfungen. Beide Prozesse warten bis zum selben Zeitpunkt und treffen dann
 // ohne weitere Abstimmung auf die frische bzw. bestehende Datenbank.
+// WP-01 R5: synthetische Anbieterwerte für den Checkout-Pfad der
+// Migrationsfälle; alle externen Aufrufe werden im Fall selbst gestubbt.
+process.env.APP_URL ??= "http://localhost:3000";
+process.env.STRIPE_SECRET_KEY ??= "sk_test_migration_r5";
+process.env.STRIPE_PRICE_ID ??= "price_month_migration_r5";
+process.env.STRIPE_WEBHOOK_SECRET ??= "whsec_test_migration_r5";
+process.env.EMAIL_API_KEY = "";
+
 const syncAt = Number(process.env.WP01_MIGRATION_SYNC_AT ?? "");
 if (Number.isFinite(syncAt) && syncAt > Date.now()) {
   while (Date.now() < syncAt) {
@@ -135,7 +143,7 @@ function createR1Schema() {
 }
 
 function prepare() {
-  if (mode === "old-schema" || mode === "rollback") createOldSchema();
+  if (mode === "old-schema" || mode === "rollback" || mode === "checkout-upgrade") createOldSchema();
   if (mode === "partial-schema") createPartialSchema();
   if (mode === "r1-migration") createR1Schema();
   if (mode === "old-code-success") {
@@ -236,6 +244,45 @@ function seedUserAndSub(userId: string) {
      VALUES (?, ?, 'premium', 'active', 'web', 'stripe', NULL, ?, ?)`,
     `sub-${userId}`,
     userId,
+    at,
+    at,
+  );
+}
+
+function seedUserWithSubscriptionStatus(userId: string, status: string) {
+  seedUserAndSub(userId);
+  run(`UPDATE subscriptions SET status = ?, provider = 'none' WHERE user_id = ?`, status, userId);
+}
+
+function insertAttempt(input: {
+  id: string;
+  userId: string;
+  status: string;
+  sessionId: string | null;
+  sessionUrl?: string | null;
+  expiresAt: string;
+  stateVersion?: number;
+  createdAt?: string;
+}) {
+  const at = input.createdAt ?? nowIso();
+  run(
+    `INSERT INTO checkout_attempts
+       (id, user_id, provider, interval, price_id, coupon_id, email, locale,
+        consent_accepted_at, consent_version, idempotency_key, status,
+        provider_session_id, provider_session_url, claim_owner, claim_expires_at,
+        subscription_state_version, expires_at, created_at, updated_at, expiry_attempts)
+     VALUES (?, ?, 'stripe', 'month', 'price_month_migration_r5', NULL, ?, 'de',
+             '2026-07-01T00:00:00.000Z', '2026-01', ?, ?, ?, ?, NULL, NULL,
+             ?, ?, ?, ?, 0)`,
+    input.id,
+    input.userId,
+    `${input.userId}@example.test`,
+    `checkout-attempt-${input.id}`,
+    input.status,
+    input.sessionId,
+    input.sessionUrl ?? (input.sessionId ? `https://checkout.test/${input.sessionId}` : null),
+    input.stateVersion ?? 0,
+    input.expiresAt,
     at,
     at,
   );
@@ -603,6 +650,248 @@ if (mode === "old-schema") {
     `SELECT processing_state FROM subscription_events WHERE provider_event_id = 'evt_open_upgrade'`,
   )!;
   assert.equal(done.processing_state, "done");
+  integrity();
+} else if (mode === "checkout-upgrade") {
+  // WP-01 R5: Altstand (ohne checkout_attempts) wurde in prepare() angelegt;
+  // der Start hat Tabelle, Indizes und FK-Anbindung additiv ergänzt.
+  const cols = all<{ name: string }>(`PRAGMA table_info(checkout_attempts)`).map((r) => r.name);
+  for (const name of [
+    "id",
+    "user_id",
+    "provider",
+    "interval",
+    "price_id",
+    "coupon_id",
+    "email",
+    "locale",
+    "consent_accepted_at",
+    "consent_version",
+    "idempotency_key",
+    "status",
+    "provider_session_id",
+    "provider_session_url",
+    "claim_owner",
+    "claim_expires_at",
+    "subscription_state_version",
+    "expires_at",
+    "created_at",
+    "updated_at",
+    "closed_at",
+    "close_reason",
+    "expiry_attempts",
+    "last_error",
+  ]) {
+    assert.ok(cols.includes(name), `Spalte checkout_attempts.${name} muss existieren`);
+  }
+  const indexes = all<{ name: string }>(`PRAGMA index_list(checkout_attempts)`).map((r) => r.name);
+  for (const name of [
+    "idx_checkout_attempt_active",
+    "idx_checkout_attempt_status",
+    "idx_checkout_attempt_session",
+  ]) {
+    assert.ok(indexes.includes(name), `Index ${name} muss existieren`);
+  }
+  const fkRows = all<{ table: string; from: string; on_delete: string }>(
+    `PRAGMA foreign_key_list(checkout_attempts)`,
+  );
+  assert.equal(fkRows.length, 1, "genau eine FK-Anbindung an users");
+  assert.equal(fkRows[0].table, "users");
+  assert.equal(fkRows[0].from, "user_id");
+  assert.equal(fkRows[0].on_delete, "CASCADE");
+
+  const now = Date.now();
+  seedUserWithSubscriptionStatus("attempt-valid-user", "none");
+  seedUserWithSubscriptionStatus("attempt-expired-user", "none");
+  seedUserWithSubscriptionStatus("attempt-changed-user", "none");
+  insertAttempt({
+    id: "att-valid",
+    userId: "attempt-valid-user",
+    status: "ready",
+    sessionId: "cs_valid",
+    expiresAt: new Date(now + 3_600_000).toISOString(),
+    createdAt: new Date(now - 3000).toISOString(),
+  });
+  insertAttempt({
+    id: "att-expired",
+    userId: "attempt-expired-user",
+    status: "ready",
+    sessionId: "cs_expired",
+    expiresAt: new Date(now - 1000).toISOString(),
+    createdAt: new Date(now - 2000).toISOString(),
+  });
+  insertAttempt({
+    id: "att-changed",
+    userId: "attempt-changed-user",
+    status: "ready",
+    sessionId: "cs_changed",
+    expiresAt: new Date(now + 3_600_000).toISOString(),
+    createdAt: new Date(now - 1000).toISOString(),
+  });
+
+  // Partieller Unique-Index: pro Konto genau ein aktiver Vorgang.
+  assert.throws(
+    () =>
+      insertAttempt({
+        id: "att-valid-duplicate",
+        userId: "attempt-valid-user",
+        status: "ready",
+        sessionId: "cs_duplicate",
+        expiresAt: new Date(now + 3_600_000).toISOString(),
+      }),
+    /UNIQUE|constraint/i,
+    "zweiter aktiver Vorgang desselben Kontos muss scheitern",
+  );
+  // FK: Vorgang ohne existierendes Konto wird abgewiesen.
+  assert.throws(
+    () =>
+      insertAttempt({
+        id: "att-missing-user",
+        userId: "missing-user",
+        status: "ready",
+        sessionId: "cs_missing",
+        expiresAt: new Date(now + 3_600_000).toISOString(),
+      }),
+    /FOREIGN KEY|constraint/i,
+    "FK-Verletzung muss abgewiesen werden",
+  );
+  assert.equal(markerCount(), 1);
+  assert.equal(markerV2Count(), 1);
+  const openCount = get<{ c: number }>(
+    `SELECT COUNT(*) AS c FROM checkout_attempts WHERE status IN ('creating', 'ready', 'expiring')`,
+  )!.c;
+  assert.equal(openCount, 3);
+  integrity();
+} else if (mode === "checkout-rollback") {
+  // Rückfall auf den Altstand: dessen Code kennt weder checkout_attempts noch
+  // state_version. Er ändert ein Abo (Aktivierung) ohne Versionserhöhung und
+  // schreibt ein LegacY-Ereignis; die Tabelle bleibt unangetastet erhalten.
+  assert.equal(
+    get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-valid'`)!.status,
+    "ready",
+  );
+  assert.equal(
+    get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-expired'`)!.status,
+    "expiring",
+    "Start unter R5 hat den abgelaufenen Vorgang bereits vorgemerkt",
+  );
+  run(`UPDATE subscriptions SET status = 'active', provider = 'stripe' WHERE user_id = 'attempt-changed-user'`);
+  run(
+    `INSERT INTO subscription_events (id, user_id, provider, event_type, provider_event_id, payload, created_at)
+     VALUES ('legacy-r5-rollback', 'attempt-changed-user', 'stripe', 'customer.subscription.updated',
+             'evt_legacy_r5_rollback', '{}', ?)`,
+    nowIso(),
+  );
+  assert.equal(
+    get<{ state_version: number }>(`SELECT state_version FROM subscriptions WHERE user_id = 'attempt-changed-user'`)!
+      .state_version,
+    0,
+    "Altcode erhöht state_version nicht",
+  );
+  assert.equal(
+    get<{ c: number }>(`SELECT COUNT(*) AS c FROM checkout_attempts`)!.c,
+    3,
+    "Altcode löscht keine Vorgänge und legt keine an",
+  );
+  assert.equal(markerCount(), 1);
+  assert.equal(markerV2Count(), 1);
+  integrity();
+} else if (mode === "checkout-reopen") {
+  // Wiederupgrade: der Start gleicht offene Vorgänge explizit mit dem
+  // inzwischen vom Altcode geänderten Abo ab. Gültige bleiben erhalten.
+  const valid = get<{ status: string; close_reason: string | null; provider_session_id: string | null }>(
+    `SELECT status, close_reason, provider_session_id FROM checkout_attempts WHERE id = 'att-valid'`,
+  )!;
+  assert.equal(valid.status, "ready", "gültiger Vorgang überlebt Neustart und Rückfall");
+  assert.equal(valid.close_reason, null);
+  assert.equal(valid.provider_session_id, "cs_valid");
+  const expired = get<{ status: string; close_reason: string | null }>(
+    `SELECT status, close_reason FROM checkout_attempts WHERE id = 'att-expired'`,
+  )!;
+  assert.equal(expired.status, "expiring");
+  assert.equal(expired.close_reason, "ttl_elapsed");
+  const changed = get<{ status: string; close_reason: string | null }>(
+    `SELECT status, close_reason FROM checkout_attempts WHERE id = 'att-changed'`,
+  )!;
+  assert.equal(changed.status, "expiring", "durch Altcode-Aktivierung überholter Vorgang wird beendet");
+  assert.equal(changed.close_reason, "subscription_changed");
+  assert.equal(markerCount(), 1, "wiederholter Start legt keinen zweiten Marker an");
+  assert.equal(markerV2Count(), 1);
+
+  // Recovery beendet die beiden vorgemerkten Sitzungen über den Anbieter und
+  // lässt den gültigen Vorgang unberührt. Danach ist ein neuer Versuch für
+  // das Konto mit abgelaufenem Vorgang sofort legitim.
+  const { createWebCheckout, runPaymentRecovery } = await import("@/lib/payments");
+  const originalFetch = globalThis.fetch;
+  const expiries: string[] = [];
+  const creates: Array<{ key: string; body: string }> = [];
+  const sessionsByKey = new Map<string, string>();
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/v1/checkout/sessions") && init?.method === "POST") {
+      const key = new Headers(init.headers).get("idempotency-key") ?? "";
+      creates.push({ key, body: String(init.body ?? "") });
+      let id = sessionsByKey.get(key);
+      if (!id) {
+        id = `cs_new_${sessionsByKey.size + 1}`;
+        sessionsByKey.set(key, id);
+      }
+      return new Response(JSON.stringify({ id, url: `https://checkout.test/${id}` }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/v1/checkout/sessions/") && url.endsWith("/expire")) {
+      const id = decodeURIComponent(url.split("/v1/checkout/sessions/")[1].split("/expire")[0]);
+      expiries.push(id);
+      return new Response(JSON.stringify({ id, status: "expired" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    throw new Error(`unerwarteter externer Aufruf im Migrationsfall: ${url}`);
+  }) as typeof fetch;
+  try {
+    const summary = await runPaymentRecovery({ now: Date.now() });
+    assert.equal(summary.checkoutAttemptsClosed, 2, "beide vorgemerkten Vorgänge bestätigt beendet");
+    assert.equal(summary.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(summary.openCheckoutAttempts, 1, "gültiger Vorgang bleibt offen");
+    assert.deepEqual(expiries.sort(), ["cs_changed", "cs_expired"], "cs_valid wird nicht beendet");
+    assert.equal(
+      get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-valid'`)!.status,
+      "ready",
+    );
+    assert.equal(
+      get<{ status: string; close_reason: string | null }>(
+        `SELECT status, close_reason FROM checkout_attempts WHERE id = 'att-expired'`,
+      )!.status,
+      "expired",
+    );
+    assert.equal(
+      get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-changed'`)!.status,
+      "superseded",
+    );
+
+    const resumed = await createWebCheckout({
+      userId: "attempt-expired-user",
+      email: "attempt-expired-user@example.test",
+      locale: "de",
+      now: Date.now(),
+    });
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.ok && resumed.sessionId, "cs_new_1");
+    assert.equal(creates.length, 1, "genau ein neuer Anbieteraufruf für das freie Konto");
+    assert.match(creates[0].key, /^checkout-attempt-/);
+    assert.notEqual(creates[0].key, "checkout-attempt-att-expired");
+    const fresh = get<{ status: string; id: string; idempotency_key: string }>(
+      `SELECT status, id, idempotency_key FROM checkout_attempts
+       WHERE user_id = 'attempt-expired-user' AND status IN ('creating', 'ready', 'expiring')`,
+    )!;
+    assert.equal(fresh.status, "ready");
+    assert.notEqual(fresh.id, "att-expired");
+    assert.equal(fresh.idempotency_key, creates[0].key);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
   integrity();
 } else if (mode === "concurrent-start") {
   assert.equal(markerCount(), 1);

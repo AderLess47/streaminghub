@@ -152,6 +152,44 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   created_at TEXT NOT NULL
 );
 
+-- Dauerhafte Reservierung eines logischen Checkout-Vorgangs (WP-01 R5).
+-- Pro Konto ist höchstens ein aktiver Vorgang zulässig; eine wiederholte
+-- Anfrage setzt den vorhandenen Vorgang fort, solange seine Parameter und
+-- sein Zustimmungsnachweis gelten. Anbieteraufrufe verwenden ausschließlich
+-- den gespeicherten Idempotenzschlüssel dieses Vorgangs.
+CREATE TABLE IF NOT EXISTS checkout_attempts (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL DEFAULT 'stripe',
+  interval TEXT NOT NULL,               -- month | year
+  price_id TEXT NOT NULL,
+  coupon_id TEXT,
+  email TEXT NOT NULL,
+  locale TEXT NOT NULL,
+  consent_accepted_at TEXT,
+  consent_version TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'creating', -- creating | ready | expiring | completed | expired | aborted | superseded | failed
+  provider_session_id TEXT UNIQUE,
+  provider_session_url TEXT,
+  claim_owner TEXT,
+  claim_expires_at TEXT,
+  subscription_state_version INTEGER NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  closed_at TEXT,
+  close_reason TEXT,
+  expiry_attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_checkout_attempt_active
+  ON checkout_attempts(user_id) WHERE status IN ('creating', 'ready', 'expiring');
+CREATE INDEX IF NOT EXISTS idx_checkout_attempt_status
+  ON checkout_attempts(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_checkout_attempt_session
+  ON checkout_attempts(provider_session_id);
+
 CREATE TABLE IF NOT EXISTS subscription_events (
   id TEXT PRIMARY KEY,
   user_id TEXT,

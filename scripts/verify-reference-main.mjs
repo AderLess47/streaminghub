@@ -24,6 +24,10 @@ if (hasRef.status !== 0) {
   console.log(`SKIPPED: Referenz-main ${REF} ist in diesem Klon nicht vorhanden (flacher Klon).`);
   process.exit(0);
 }
+const headResult = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" });
+if (headResult.status !== 0) throw new Error(headResult.stderr || "HEAD nicht ermittelbar");
+const CURRENT_HEAD = headResult.stdout.trim();
+console.log(`Prüfstand: Referenz-main ${REF}, aktueller Arbeitsstand ${CURRENT_HEAD}`);
 
 const workDir = mkdtempSync(path.join(tmpdir(), "streaminghub-refmain-"));
 const refRoot = path.join(workDir, "ref");
@@ -126,13 +130,13 @@ try {
   const oldBundle = path.join(workDir, "old.mjs");
   const migBundle = path.join(workDir, "migrate.mjs");
   esbuild(oldEntry, oldBundle, refRoot);
-  // R2-Migration kommt aus dem aktuellen Arbeitsbaum, nicht aus 0dda972.
-  const migEntryR2 = path.join(repoRoot, "scripts", "wp01-refmain-migrate.tmp.ts");
-  writeFileSync(migEntryR2, migrationHarness);
+  // Die Migration kommt aus dem aktuellen Arbeitsbaum, nicht aus 0dda972.
+  const migEntryCurrent = path.join(repoRoot, "scripts", "wp01-refmain-migrate.tmp.ts");
+  writeFileSync(migEntryCurrent, migrationHarness);
   try {
-    esbuild(migEntryR2, migBundle, repoRoot);
+    esbuild(migEntryCurrent, migBundle, repoRoot);
   } finally {
-    rmSync(migEntryR2, { force: true });
+    rmSync(migEntryCurrent, { force: true });
   }
 
   const seedOld = (dbPath) => {
@@ -214,7 +218,11 @@ try {
     console.log("  ✓ Referenz-main ohne Benutzer → R2: ambiguous, keine automatische Wiederholung");
   }
 
-  console.log("\nReferenz-main-Gegenprobe (0dda972) gegen R2 bestanden.");
+  console.log(
+    `\nReferenz-main-Gegenprobe (${REF.slice(0, 7)}) gegen Arbeitsstand ${CURRENT_HEAD.slice(0, 7)} (${CURRENT_HEAD}) bestanden.`,
+  );
+  assert.match(CURRENT_HEAD, /^[0-9a-f]{40}$/, "tatsächliche HEAD-SHA muss im Protokoll stehen");
+  console.log(`PROTOKOLL_SHA referenz_main=${REF} arbeitsstand=${CURRENT_HEAD}`);
 } finally {
   spawnSync("git", ["worktree", "remove", "--force", refRoot], { cwd: repoRoot });
   rmSync(workDir, { recursive: true, force: true });

@@ -55,5 +55,8 @@ console.log(
     ambiguous: body.ambiguous ?? 0,
     pendingEventsRemaining: body.pendingEventsRemaining ?? 0,
     openMailsRemaining: body.openMailsRemaining ?? 0,
+    checkoutAttemptsClosed: body.checkoutAttemptsClosed ?? 0,
+    checkoutAttemptsExpiryFailed: body.checkoutAttemptsExpiryFailed ?? 0,
+    openCheckoutAttempts: body.openCheckoutAttempts ?? 0,
   }),
 );

@@ -28,11 +28,30 @@ export { PREMIUM_PLAN_ID, PREMIUM_PRICE_EUR };
 const STRIPE_TIMEOUT_MS = 10_000;
 
 export type CheckoutOutcome =
-  | { ok: true; url: string; sessionId: string }
+  | {
+      ok: true;
+      url: string;
+      sessionId: string;
+      attemptId?: string;
+      consentAcceptedAt?: string;
+      consentVersion?: string;
+      expiresAt?: string;
+      resumed?: boolean;
+    }
   | {
       ok: false;
-      code: "not_configured" | "already_active" | "unsupported_channel" | "provider_error" | "stale";
+      code:
+        | "not_configured"
+        | "already_active"
+        | "unsupported_channel"
+        | "provider_error"
+        | "stale"
+        | "in_progress"
+        | "expiry_failed";
       message: string;
+      attemptId?: string;
+      consentAcceptedAt?: string;
+      consentVersion?: string;
     };
 
 export type SubscriptionStatus =
@@ -261,80 +280,197 @@ async function fetchSubscription(subscriptionId: string) {
  * subscriptions are handled by Amazon In-App Purchasing and are recorded via
  * the admin/provider sync instead (channel = 'amazon').
  */
-export async function createWebCheckout(params: {
-  userId: string;
+/** Lease eines Anbieteraufrufs; nach Ablauf darf ein Retry denselben
+ *  Vorgang mit demselben Idempotenzschlüssel fortsetzen. */
+const CHECKOUT_ATTEMPT_LEASE_MS = 15_000;
+/** Gültigkeitsdauer eines logischen Kaufversuchs. */
+export const CHECKOUT_ATTEMPT_TTL_MS = 30 * 60_000;
+
+const CHECKOUT_ATTEMPT_ACTIVE_SQL = "('creating', 'ready', 'expiring')";
+
+type CheckoutAttemptStatus =
+  | "creating"
+  | "ready"
+  | "expiring"
+  | "completed"
+  | "expired"
+  | "aborted"
+  | "superseded"
+  | "failed";
+
+type CheckoutAttemptRow = {
+  id: string;
+  user_id: string;
+  provider: string;
+  interval: "month" | "year";
+  price_id: string;
+  coupon_id: string | null;
   email: string;
   locale: string;
-  /** Optionaler Stripe-Coupon (z. B. Umwandlung nach dem Testzeitraum). */
-  couponId?: string | null;
-  /** Abrechnung; ohne Angabe monatlich, damit bestehende Aufrufer gleich bleiben. */
-  interval?: "month" | "year";
-  /** Zeitpunkt der AGB-/Widerrufszustimmung; wird als Nachweis an Stripe übergeben. */
-  consentAcceptedAt?: string;
-  consentVersion?: string;
-}): Promise<CheckoutOutcome> {
-  const subscription = ensureSubscription(params.userId);
-  const status = effectiveStatus(subscription);
-  if (status === "active") {
-    return {
-      ok: false,
-      code: "already_active",
-      message: "Für dieses Konto ist bereits ein aktives Premium-Abonnement hinterlegt.",
-    };
-  }
-  // R4/R3-02: Relevanten Ausgangszustand vor der externen Abfrage festhalten.
-  // Jede Status-, Anbieter- oder Identitätsänderung erhöht state_version; die
-  // verspätete Checkout-Antwort darf diese Änderung nicht überschreiben.
-  const snapshotVersion = subscription.state_version ?? 0;
-  const snapshotProvider = subscription.provider;
-  const snapshotSubscriptionId = subscription.provider_subscription_id;
-  if (!billingConfigured()) {
-    return {
-      ok: false,
-      code: "not_configured",
-      message:
-        "Die Zahlungsabwicklung ist noch nicht mit einem Zahlungsanbieter verbunden. Es wurde keine Zahlung ausgelöst.",
-    };
-  }
+  consent_accepted_at: string | null;
+  consent_version: string | null;
+  idempotency_key: string;
+  status: CheckoutAttemptStatus;
+  provider_session_id: string | null;
+  provider_session_url: string | null;
+  claim_owner: string | null;
+  claim_expires_at: string | null;
+  subscription_state_version: number;
+  expires_at: string;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+  close_reason: string | null;
+  expiry_attempts: number;
+  last_error: string | null;
+};
 
-  const interval = params.interval === "year" ? "year" : "month";
-  const priceId = interval === "year" ? env.billing.stripeAnnualPriceId : env.billing.stripePriceId;
-  if (!priceId) {
-    return {
-      ok: false,
-      code: "not_configured",
-      message: "Der Jahresabschluss ist derzeit nicht verfügbar.",
-    };
-  }
+type CheckoutProviderResult =
+  | { ok: true; sessionId: string; url: string }
+  | { ok: false; ambiguous: boolean; message: string; error: string };
 
+function getCheckoutAttempt(id: string) {
+  return get<CheckoutAttemptRow>(`SELECT * FROM checkout_attempts WHERE id = ?`, id);
+}
+
+function getActiveCheckoutAttempt(userId: string) {
+  return get<CheckoutAttemptRow>(
+    `SELECT * FROM checkout_attempts WHERE user_id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL} LIMIT 1`,
+    userId,
+  );
+}
+
+function checkoutAttemptMeta(
+  attempt:
+    | { id: string; consent_accepted_at: string | null; consent_version: string | null }
+    | null
+    | undefined,
+) {
+  return {
+    ...(attempt ? { attemptId: attempt.id } : {}),
+    ...(attempt?.consent_accepted_at ? { consentAcceptedAt: attempt.consent_accepted_at } : {}),
+    ...(attempt?.consent_version ? { consentVersion: attempt.consent_version } : {}),
+  };
+}
+
+function checkoutAttemptFinalStatus(reason: string): "expired" | "aborted" | "superseded" {
+  if (reason === "ttl_elapsed") return "expired";
+  if (reason === "aborted") return "aborted";
+  return "superseded";
+}
+
+function completeCheckoutAttemptExpiryTx(attemptId: string, reason: string, at: string) {
+  run(
+    `UPDATE checkout_attempts
+     SET status = ?, closed_at = ?, close_reason = ?,
+         claim_owner = NULL, claim_expires_at = NULL, last_error = NULL, updated_at = ?
+     WHERE id = ? AND status = 'expiring'`,
+    checkoutAttemptFinalStatus(reason),
+    at,
+    reason,
+    at,
+    attemptId,
+  );
+}
+
+/**
+ * Schließt offene Vorgänge nach einer Abo-Änderung. Eine bestätigte Sitzung
+ * wird als abgeschlossen markiert; alle anderen offenen Vorgänge werden zur
+ * Anbieter-Ablaufbestätigung vorgemerkt, damit keine zweite nutzbare Sitzung
+ * zurückbleibt.
+ */
+function closeCheckoutAttemptsForSubscriptionTx(
+  userId: string,
+  options: { completedSessionId?: string | null; reason?: string; at: string },
+) {
+  const reason = options.reason ?? "subscription_changed";
+  if (options.completedSessionId) {
+    run(
+      `UPDATE checkout_attempts
+       SET status = 'completed', closed_at = ?, close_reason = 'checkout_completed',
+           claim_owner = NULL, claim_expires_at = NULL, last_error = NULL, updated_at = ?
+       WHERE provider_session_id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+      options.at,
+      options.at,
+      options.completedSessionId,
+    );
+  }
+  run(
+    `UPDATE checkout_attempts
+     SET status = 'expiring', close_reason = COALESCE(close_reason, ?),
+         claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
+     WHERE user_id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+    reason,
+    options.at,
+    userId,
+  );
+}
+
+/**
+ * Ein widersprüchliches Checkout-Ereignis zu einer Sitzung beendet den
+ * zugehörigen offenen Vorgang sichtbar; der Konflikt bleibt in
+ * `subscription_events` zur Abstimmung erhalten.
+ */
+function closeCheckoutAttemptBySessionTx(sessionId: string, note: string, at: string) {
+  run(
+    `UPDATE checkout_attempts
+     SET status = 'superseded', closed_at = ?, close_reason = ?, last_error = ?,
+         claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
+     WHERE provider_session_id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+    at,
+    note,
+    note,
+    at,
+    sessionId,
+  );
+}
+
+function checkoutSessionRequestBody(attempt: {
+  user_id: string;
+  email: string;
+  locale: string;
+  interval: string;
+  price_id: string;
+  coupon_id: string | null;
+  consent_accepted_at: string | null;
+  consent_version: string | null;
+}) {
   const body = new URLSearchParams({
     mode: "subscription",
-    "line_items[0][price]": priceId,
+    "line_items[0][price]": attempt.price_id,
     "line_items[0][quantity]": "1",
-    customer_email: params.email,
-    client_reference_id: params.userId,
-    "metadata[userId]": params.userId,
-    "subscription_data[metadata][userId]": params.userId,
-    "subscription_data[metadata][interval]": interval,
-    locale: stripeLocale(params.locale),
+    customer_email: attempt.email,
+    client_reference_id: attempt.user_id,
+    "metadata[userId]": attempt.user_id,
+    "subscription_data[metadata][userId]": attempt.user_id,
+    "subscription_data[metadata][interval]": attempt.interval,
+    locale: stripeLocale(attempt.locale),
     success_url: `${env.appUrl}/dashboard/subscription?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${env.appUrl}/premium?checkout=canceled`,
     allow_promotion_codes: "false",
   });
-  if (params.couponId) {
+  if (attempt.coupon_id) {
     // Rabatte kommen ausschließlich von hier: kein frei eintippbarer Code im
     // Checkout, und der Betrag wird erst nach serverseitiger Prüfung gesetzt.
-    body.set("discounts[0][coupon]", params.couponId);
-    body.set("metadata[coupon]", params.couponId);
+    body.set("discounts[0][coupon]", attempt.coupon_id);
+    body.set("metadata[coupon]", attempt.coupon_id);
   }
-  if (params.consentAcceptedAt) {
-    // Nachweis der Zustimmung aus dem Checkout; bleibt beim Zahlungsanbieter
-    // erhalten, auch wenn das lokale Audit-Log später gelöscht wird.
-    body.set("metadata[consentAcceptedAt]", params.consentAcceptedAt);
+  if (attempt.consent_accepted_at) {
+    // Gespeicherter Nachweis des Vorgangs; bei Wiederholungen unverändert.
+    body.set("metadata[consentAcceptedAt]", attempt.consent_accepted_at);
     body.set("metadata[consentWithdrawalLoss]", "true");
-    if (params.consentVersion) body.set("metadata[consentVersion]", params.consentVersion);
+    if (attempt.consent_version) body.set("metadata[consentVersion]", attempt.consent_version);
   }
+  return body;
+}
 
+/**
+ * Erzeugt eine Checkout-Sitzung mit dem stabilen Idempotenzschlüssel des
+ * logischen Vorgangs. Ein Anbieter liefert je Schlüssel genau eine Sitzung;
+ * Wiederholungen nach Antwortverlust oder Absturz erhalten dieselbe Sitzung.
+ */
+async function requestStripeCheckoutSession(attempt: CheckoutAttemptRow): Promise<CheckoutProviderResult> {
+  const body = checkoutSessionRequestBody(attempt);
   let response: Response;
   let payload: { id?: string; url?: string; error?: { message?: string } };
   try {
@@ -342,10 +478,8 @@ export async function createWebCheckout(params: {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
-        // R4/R3-02: Eigene Idempotenz-ID je Aufruf. Parallele Aufrufe erhalten
-        // getrennte Sitzungen; die Verlierer-Sitzung wird unten gezielt beendet,
-        // statt die bereits freigegebene Gewinner-Sitzung zu treffen.
-        "idempotency-key": `checkout-${params.userId}-${randomUUID()}`,
+        // Stabil je logischem Vorgang, nicht je Aufruf und nicht minutengebunden.
+        "idempotency-key": attempt.idempotency_key,
       },
       // Stripe replaces the literal placeholder; keep its braces unescaped.
       body: body.toString().replace(/%7BCHECKOUT_SESSION_ID%7D/g, "{CHECKOUT_SESSION_ID}"),
@@ -359,89 +493,681 @@ export async function createWebCheckout(params: {
     console.error("stripe checkout failed", error);
     return {
       ok: false,
-      code: "provider_error",
+      ambiguous: true,
       message: "Der Zahlungsdienstleister ist derzeit nicht erreichbar.",
+      error: error instanceof Error ? error.message : String(error),
     };
   }
-  if (!response.ok || !payload.url || !payload.id) {
+  if (!response.ok) {
     console.error("stripe checkout error", response.status, payload.error?.message);
     return {
       ok: false,
-      code: "provider_error",
+      ambiguous: false,
       message: "Der Zahlungsdienstleister hat die Sitzung nicht erstellt. Bitte später erneut versuchen.",
+      error: payload.error?.message ?? `HTTP ${response.status}`,
     };
   }
-
-  const sessionId = payload.id;
-  const sessionUrl = payload.url;
-  let stale = false;
-  try {
-    transaction(() => {
-      const current = ensureSubscription(params.userId);
-      const changed =
-        (current.state_version ?? 0) !== snapshotVersion ||
-        current.provider !== snapshotProvider ||
-        current.provider_subscription_id !== snapshotSubscriptionId ||
-        effectiveStatus(current) === "active";
-      if (changed) {
-        stale = true;
-        return;
-      }
-      const updated = run(
-        `UPDATE subscriptions
-         SET status = 'pending', provider = 'stripe', channel = 'web',
-             coupon_id = COALESCE(?, coupon_id), state_version = state_version + 1, updated_at = ?
-         WHERE user_id = ? AND state_version = ? AND provider = ?
-           AND provider_subscription_id IS ?`,
-        params.couponId ?? null,
-        nowIso(),
-        params.userId,
-        snapshotVersion,
-        snapshotProvider,
-        snapshotSubscriptionId,
-      );
-      if (Number(updated.changes ?? 0) !== 1) stale = true;
-    });
-  } catch (error) {
-    console.error("stripe checkout state update failed", error);
-    // Die Sitzung wurde beim Anbieter bereits erzeugt, lokal aber nicht
-    // übernommen. Sie darf nicht als veralteter Link beim Kunden landen.
-    await expireStripeCheckoutSession(sessionId);
+  if (!payload.url || !payload.id) {
+    console.error("stripe checkout error", response.status, "Sitzung ohne ID oder URL");
     return {
       ok: false,
-      code: "provider_error",
-      message: "Der Zahlungsdienstleister ist derzeit nicht erreichbar.",
+      ambiguous: true,
+      message: "Der Zahlungsdienstleister hat die Sitzung nicht erstellt. Bitte später erneut versuchen.",
+      error: "missing_session_fields",
     };
   }
-
-  if (stale) {
-    // Lokaler Zustand wurde zwischenzeitlich geändert (Abo aktiviert,
-    // gekündigt, Admin-/Anbieter-/Trial-Wechsel oder paralleler Checkout).
-    // Aktuellen Zustand bewahren, die fremde Sitzung beim Anbieter beenden und
-    // niemals eine URL oder Bestätigungsmail für den veralteten Versuch liefern.
-    await expireStripeCheckoutSession(sessionId);
-    return {
-      ok: false,
-      code: "stale",
-      message: "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.",
-    };
-  }
-  return { ok: true, url: sessionUrl, sessionId };
+  return { ok: true, sessionId: payload.id, url: payload.url };
 }
 
-/** Beendet eine beim Anbieter erzeugte, lokal nicht übernommene Checkout-Sitzung. */
-async function expireStripeCheckoutSession(sessionId: string) {
+/** Beendet eine beim Anbieter erzeugte Checkout-Sitzung; true = bestätigt beendet. */
+async function expireStripeCheckoutSession(sessionId: string): Promise<boolean> {
   try {
     const response = await stripeRequest(
       `/v1/checkout/sessions/${encodeURIComponent(sessionId)}/expire`,
       { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" } },
     );
     if (!response.ok) {
+      if (response.status === 404) return true;
+      let detail = "";
+      try {
+        const payload = (await response.json()) as { error?: { code?: string; message?: string } };
+        detail = `${payload.error?.code ?? ""} ${payload.error?.message ?? ""}`.toLowerCase();
+      } catch {
+        // Antwortkörper nicht lesbar; Status bleibt maßgeblich.
+      }
+      if (detail.includes("already expired") || detail.includes("session is expired")) return true;
       console.error("stripe checkout expire error", response.status);
+      return false;
     }
+    return true;
   } catch (error) {
     console.error("stripe checkout expire failed", error);
+    return false;
   }
+}
+
+/**
+ * Beendet einen offenen Vorgang beim Anbieter. Ohne gespeicherte Sitzungs-ID
+ * wird die Sitzung über denselben Idempotenzschlüssel abgerufen (oder ersatzweise
+ * erzeugt) und danach beendet, damit ein Absturz nach Anbietererfolg keine
+ * nutzbare Sitzung hinterlässt. Schlägt die Bestätigung fehl, bleibt der
+ * Vorgang `expiring` und blockiert neue Sitzungen bis zur Bestätigung.
+ */
+async function performAttemptExpiry(
+  attempt: CheckoutAttemptRow,
+  reason: string,
+  now: number,
+): Promise<{ ok: boolean }> {
+  const nowText = new Date(now).toISOString();
+  let sessionId = attempt.provider_session_id;
+  if (!sessionId) {
+    const retrieved = await requestStripeCheckoutSession(attempt);
+    if (!retrieved.ok) {
+      if (retrieved.ambiguous) {
+        run(
+          `UPDATE checkout_attempts
+           SET status = 'expiring', close_reason = COALESCE(close_reason, ?),
+               claim_owner = NULL, claim_expires_at = NULL,
+               expiry_attempts = expiry_attempts + 1, last_error = ?, updated_at = ?
+           WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+          reason,
+          retrieved.error.slice(0, 500),
+          nowText,
+          attempt.id,
+        );
+        return { ok: false };
+      }
+      run(
+        `UPDATE checkout_attempts
+         SET status = ?, closed_at = ?, close_reason = ?, claim_owner = NULL,
+             claim_expires_at = NULL, last_error = ?, updated_at = ?
+         WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+        checkoutAttemptFinalStatus(reason),
+        nowText,
+        reason,
+        retrieved.error.slice(0, 500),
+        nowText,
+        attempt.id,
+      );
+      return { ok: true };
+    }
+    sessionId = retrieved.sessionId;
+  }
+
+  // Vor dem Anbieteraufruf exklusiv als `expiring` markieren: kein paralleler
+  // Aufruf kann dieselbe Sitzung noch als gültig binden oder erneut ausgeben.
+  run(
+    `UPDATE checkout_attempts
+     SET status = 'expiring', provider_session_id = COALESCE(provider_session_id, ?),
+         close_reason = COALESCE(close_reason, ?),
+         claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
+     WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+    sessionId,
+    reason,
+    nowText,
+    attempt.id,
+  );
+  const expired = await expireStripeCheckoutSession(sessionId);
+  if (expired) {
+    transaction(() => completeCheckoutAttemptExpiryTx(attempt.id, reason, nowText));
+    return { ok: true };
+  }
+  run(
+    `UPDATE checkout_attempts
+     SET status = 'expiring', close_reason = COALESCE(close_reason, ?),
+         expiry_attempts = expiry_attempts + 1, last_error = 'expire_failed',
+         claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
+     WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+    reason,
+    nowText,
+    attempt.id,
+  );
+  return { ok: false };
+}
+
+/**
+ * Expliziter Abbruch eines offenen Checkout-Vorgangs (z. B. Kunde bricht ab
+ * oder ein neuer Tarif löst den alten Vorgang ab). Die Sitzung wird erst nach
+ * Anbieterbestätigung freigegeben; bei Fehler bleibt der Vorgang sichtbar
+ * `expiring` und ein neuer Versuch wird kontrolliert abgewiesen.
+ */
+export async function cancelCheckoutAttempt(
+  userId: string,
+  options: { now?: number } = {},
+): Promise<{ ok: true; attemptId: string } | { ok: false; code: "not_found" | "expiry_failed"; attemptId?: string }> {
+  const now = options.now ?? Date.now();
+  const attempt = getActiveCheckoutAttempt(userId);
+  if (!attempt) return { ok: false, code: "not_found" };
+  if (attempt.status === "expiring") {
+    const result = await performAttemptExpiry(
+      attempt,
+      attempt.close_reason ?? "aborted",
+      now,
+    );
+    return result.ok
+      ? { ok: true, attemptId: attempt.id }
+      : { ok: false, code: "expiry_failed", attemptId: attempt.id };
+  }
+  const result = await performAttemptExpiry(attempt, "aborted", now);
+  return result.ok
+    ? { ok: true, attemptId: attempt.id }
+    : { ok: false, code: "expiry_failed", attemptId: attempt.id };
+}
+
+export async function createWebCheckout(params: {
+  userId: string;
+  email: string;
+  locale: string;
+  /** Optionaler Stripe-Coupon (z. B. Umwandlung nach dem Testzeitraum). */
+  couponId?: string | null;
+  /** Abrechnung; ohne Angabe monatlich, damit bestehende Aufrufer gleich bleiben. */
+  interval?: "month" | "year";
+  /** Zeitpunkt der AGB-/Widerrufszustimmung; wird als Nachweis an Stripe übergeben. */
+  consentAcceptedAt?: string;
+  consentVersion?: string;
+  /** Nur für Tests: feste Uhrzeit in Millisekunden. */
+  now?: number;
+  /** Nur für Tests: Prozessabbruch nach Anbieterantwort vor lokaler Bestätigung. */
+  hooks?: { afterProviderCreate?: (info: { attemptId: string; sessionId: string }) => void };
+}): Promise<CheckoutOutcome> {
+  const now = params.now ?? Date.now();
+  const nowText = new Date(now).toISOString();
+  const owner = randomUUID();
+  const interval: "month" | "year" = params.interval === "year" ? "year" : "month";
+  const couponId = params.couponId ?? null;
+  const consentAcceptedAt = params.consentAcceptedAt ?? null;
+  const consentVersion = params.consentVersion ?? null;
+
+  ensureSubscription(params.userId);
+  const initial = getSubscription(params.userId)!;
+  if (effectiveStatus(initial) === "active") {
+    return {
+      ok: false,
+      code: "already_active",
+      message: "Für dieses Konto ist bereits ein aktives Premium-Abonnement hinterlegt.",
+    };
+  }
+
+  for (let round = 0; round < 8; round++) {
+    type ReserveAction =
+      | { kind: "already_active" }
+      | { kind: "not_configured"; message: string }
+      | { kind: "resume"; attempt: CheckoutAttemptRow }
+      | { kind: "in_progress"; attempt: CheckoutAttemptRow }
+      | { kind: "expire"; attempt: CheckoutAttemptRow; reason: string }
+      | { kind: "call_provider"; attempt: CheckoutAttemptRow; fresh: boolean };
+
+    const action = transaction((): ReserveAction => {
+      const current = ensureSubscription(params.userId);
+      if (effectiveStatus(current) === "active") return { kind: "already_active" };
+      const currentVersion = current.state_version ?? 0;
+      const requestedPrice =
+        interval === "year" ? env.billing.stripeAnnualPriceId : env.billing.stripePriceId;
+      const active = getActiveCheckoutAttempt(params.userId);
+
+      if (active) {
+        // Jede Änderung am Abo (auch außerhalb dieses Vorgangs, z. B. durch
+        // Webhook, Kündigung, Admin, Trial oder Rollback-Altcode) macht den
+        // gespeicherten Ausgangszustand ungültig. Die alte Sitzung wird vor
+        // einer neuen Anfrage bestätigt beendet.
+        if (currentVersion !== active.subscription_state_version) {
+          return { kind: "expire", attempt: active, reason: "subscription_changed" };
+        }
+        if (active.status === "expiring") {
+          return { kind: "expire", attempt: active, reason: active.close_reason ?? "reconcile" };
+        }
+        const expired = Date.parse(active.expires_at) <= now;
+        if (expired) return { kind: "expire", attempt: active, reason: "ttl_elapsed" };
+        const consentShapeMatches =
+          (active.consent_accepted_at === null) === (consentAcceptedAt === null) &&
+          (active.consent_version ?? null) === consentVersion;
+        const paramsMatch =
+          active.provider === "stripe" &&
+          active.interval === interval &&
+          (!requestedPrice || active.price_id === requestedPrice) &&
+          (active.coupon_id ?? null) === couponId &&
+          active.email === params.email &&
+          active.locale === params.locale &&
+          consentShapeMatches;
+        if (!paramsMatch) {
+          return { kind: "expire", attempt: active, reason: "parameters_changed" };
+        }
+        if (active.status === "ready") {
+          return { kind: "resume", attempt: active };
+        }
+        // status === "creating"
+        const leaseLive =
+          active.claim_owner !== null &&
+          active.claim_expires_at !== null &&
+          Date.parse(active.claim_expires_at) > now;
+        if (leaseLive) return { kind: "in_progress", attempt: active };
+        const claimed = run(
+          `UPDATE checkout_attempts
+           SET claim_owner = ?, claim_expires_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'creating'
+             AND (claim_owner IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?)`,
+          owner,
+          new Date(now + CHECKOUT_ATTEMPT_LEASE_MS).toISOString(),
+          nowText,
+          active.id,
+          nowText,
+        );
+        if (Number(claimed.changes ?? 0) !== 1) return { kind: "in_progress", attempt: active };
+        return { kind: "call_provider", attempt: getCheckoutAttempt(active.id)!, fresh: false };
+      }
+
+      if (!billingConfigured()) {
+        return {
+          kind: "not_configured",
+          message:
+            "Die Zahlungsabwicklung ist noch nicht mit einem Zahlungsanbieter verbunden. Es wurde keine Zahlung ausgelöst.",
+        };
+      }
+      if (!requestedPrice) {
+        return { kind: "not_configured", message: "Der Jahresabschluss ist derzeit nicht verfügbar." };
+      }
+      const id = randomUUID();
+      const expiresAt = new Date(now + CHECKOUT_ATTEMPT_TTL_MS).toISOString();
+      try {
+        run(
+          `INSERT INTO checkout_attempts
+             (id, user_id, provider, interval, price_id, coupon_id, email, locale,
+              consent_accepted_at, consent_version, idempotency_key, status,
+              claim_owner, claim_expires_at, subscription_state_version, expires_at,
+              created_at, updated_at, expiry_attempts)
+           VALUES (?, ?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?, 'creating', ?, ?, ?, ?, ?, ?, 0)`,
+          id,
+          params.userId,
+          interval,
+          requestedPrice,
+          couponId,
+          params.email,
+          params.locale,
+          consentAcceptedAt,
+          consentVersion,
+          `checkout-attempt-${id}`,
+          owner,
+          new Date(now + CHECKOUT_ATTEMPT_LEASE_MS).toISOString(),
+          currentVersion,
+          expiresAt,
+          nowText,
+          nowText,
+        );
+      } catch (error) {
+        const again = getActiveCheckoutAttempt(params.userId);
+        if (again) return { kind: "in_progress", attempt: again };
+        throw error;
+      }
+      return { kind: "call_provider", attempt: getCheckoutAttempt(id)!, fresh: true };
+    });
+
+    if (action.kind === "already_active") {
+      return {
+        ok: false,
+        code: "already_active",
+        message: "Für dieses Konto ist bereits ein aktives Premium-Abonnement hinterlegt.",
+      };
+    }
+    if (action.kind === "not_configured") {
+      return { ok: false, code: "not_configured", message: action.message };
+    }
+    if (action.kind === "in_progress") {
+      return {
+        ok: false,
+        code: "in_progress",
+        message: "Ein Checkout wird bereits erstellt. Bitte lade die Seite neu.",
+        ...checkoutAttemptMeta(action.attempt),
+      };
+    }
+    if (action.kind === "resume") {
+      return {
+        ok: true,
+        url: action.attempt.provider_session_url!,
+        sessionId: action.attempt.provider_session_id!,
+        ...checkoutAttemptMeta(action.attempt),
+        expiresAt: action.attempt.expires_at,
+        resumed: true,
+      };
+    }
+    if (action.kind === "expire") {
+      const expired = await performAttemptExpiry(action.attempt, action.reason, now);
+      if (!expired.ok) {
+        return {
+          ok: false,
+          code: "expiry_failed",
+          message:
+            "Ein früherer Checkout-Vorgang konnte nicht beendet werden. Bitte versuche es erneut.",
+          ...checkoutAttemptMeta(action.attempt),
+        };
+      }
+      continue;
+    }
+
+    const attempt = action.attempt;
+    if (action.fresh) {
+      const freshSub = ensureSubscription(params.userId);
+      const freshActive = effectiveStatus(freshSub) === "active";
+      const freshChanged = (freshSub.state_version ?? 0) !== attempt.subscription_state_version;
+      if (freshActive || freshChanged) {
+        // Noch kein Anbieteraufruf erfolgt; der frische Vorgang kann ohne
+        // Sitzung kontrolliert geschlossen werden.
+        run(
+          `UPDATE checkout_attempts
+           SET status = 'superseded', closed_at = ?, close_reason = ?,
+               claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
+           WHERE id = ? AND status = 'creating' AND claim_owner = ?`,
+          nowText,
+          freshActive ? "subscription_active" : "subscription_changed",
+          nowText,
+          attempt.id,
+          owner,
+        );
+        if (freshActive) continue;
+        return {
+          ok: false,
+          code: "stale",
+          message: "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.",
+          ...checkoutAttemptMeta(attempt),
+        };
+      }
+    } else {
+      const reclaimedSub = ensureSubscription(params.userId);
+      const reclaimedActive = effectiveStatus(reclaimedSub) === "active";
+      const reclaimedChanged =
+        (reclaimedSub.state_version ?? 0) !== attempt.subscription_state_version;
+      if (reclaimedActive || reclaimedChanged) {
+        const cleanup = await performAttemptExpiry(attempt, "subscription_changed", now);
+        if (!cleanup.ok) {
+          return {
+            ok: false,
+            code: "expiry_failed",
+            message:
+              "Ein früherer Checkout-Vorgang konnte nicht beendet werden. Bitte versuche es erneut.",
+            ...checkoutAttemptMeta(attempt),
+          };
+        }
+        if (reclaimedActive) continue;
+        return {
+          ok: false,
+          code: "stale",
+          message: "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.",
+          ...checkoutAttemptMeta(attempt),
+        };
+      }
+    }
+
+    const provider = await requestStripeCheckoutSession(attempt);
+    if (!provider.ok) {
+      if (provider.ambiguous) {
+        // Antwortverlust/Timeout: Vorgang bleibt mit stabilem Schlüssel offen,
+        // damit ein Retry dieselbe Sitzung abruft statt eine zweite zu erzeugen.
+        run(
+          `UPDATE checkout_attempts
+           SET claim_owner = NULL, claim_expires_at = NULL, last_error = ?, updated_at = ?
+           WHERE id = ? AND status = 'creating' AND claim_owner = ?`,
+          provider.error.slice(0, 500),
+          nowText,
+          attempt.id,
+          owner,
+        );
+        return {
+          ok: false,
+          code: "provider_error",
+          message: provider.message,
+          ...checkoutAttemptMeta(attempt),
+        };
+      }
+      run(
+        `UPDATE checkout_attempts
+         SET status = 'failed', closed_at = ?, close_reason = 'provider_error',
+             claim_owner = NULL, claim_expires_at = NULL, last_error = ?, updated_at = ?
+         WHERE id = ? AND status = 'creating' AND claim_owner = ?`,
+        nowText,
+        provider.error.slice(0, 500),
+        nowText,
+        attempt.id,
+        owner,
+      );
+      return {
+        ok: false,
+        code: "provider_error",
+        message: provider.message,
+        ...checkoutAttemptMeta(attempt),
+      };
+    }
+
+    const sessionId = provider.sessionId;
+    const sessionUrl = provider.url;
+    params.hooks?.afterProviderCreate?.({ attemptId: attempt.id, sessionId });
+
+    type FinalizeAction =
+      | { kind: "bound"; attempt: CheckoutAttemptRow }
+      | { kind: "existing_success"; attempt: CheckoutAttemptRow }
+      | { kind: "deferred_to_owner"; attempt: CheckoutAttemptRow }
+      | { kind: "stale_expire"; reason: string; transitioned: boolean; attempt: CheckoutAttemptRow };
+    let final: FinalizeAction;
+    try {
+      final = transaction((): FinalizeAction => {
+        const current = ensureSubscription(params.userId);
+        const row = getCheckoutAttempt(attempt.id);
+        if (!row) {
+          return { kind: "stale_expire", reason: "attempt_missing", transitioned: false, attempt };
+        }
+        const currentVersion = current.state_version ?? 0;
+        const activeSub = effectiveStatus(current) === "active";
+        const notExpired = Date.parse(row.expires_at) > now;
+        if (row.status === "ready" && row.provider_session_id === sessionId) {
+          // Ein verspäteter Aufruf (z. B. nach Lease-Übernahme) darf die
+          // bereits gültig gebundene Sitzung weder ablaufen lassen noch eine
+          // zweite Sitzung erzeugen.
+          if (!activeSub && currentVersion === row.subscription_state_version && notExpired) {
+            return { kind: "existing_success", attempt: row };
+          }
+          const reason = activeSub ? "subscription_active" : "subscription_changed";
+          const transition = run(
+            `UPDATE checkout_attempts
+             SET status = 'expiring', provider_session_id = COALESCE(provider_session_id, ?),
+                 close_reason = COALESCE(close_reason, ?),
+                 claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
+             WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}
+               AND (provider_session_id IS NULL OR provider_session_id = ?)`,
+            sessionId,
+            reason,
+            nowText,
+            row.id,
+            sessionId,
+          );
+          return {
+            kind: "stale_expire",
+            reason,
+            transitioned: Number(transition.changes ?? 0) === 1,
+            attempt: row,
+          };
+        }
+        if (row.status === "creating" && row.claim_owner !== null && row.claim_owner !== owner) {
+          // Ein anderer Aufruf besitzt die Lease und verwendet denselben
+          // stabilen Schlüssel; dessen Sitzung darf nicht beendet werden.
+          return { kind: "deferred_to_owner", attempt: row };
+        }
+        if (row.status === "creating" && row.claim_owner === null) {
+          const claimed = run(
+            `UPDATE checkout_attempts
+             SET claim_owner = ?, claim_expires_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'creating' AND claim_owner IS NULL`,
+            owner,
+            new Date(now + CHECKOUT_ATTEMPT_LEASE_MS).toISOString(),
+            nowText,
+            row.id,
+          );
+          if (Number(claimed.changes ?? 0) === 1) {
+            row.claim_owner = owner;
+          } else {
+            return { kind: "deferred_to_owner", attempt: row };
+          }
+        }
+        const ownsClaim = row.status === "creating" && row.claim_owner === owner;
+        const versionOk = !activeSub && currentVersion === row.subscription_state_version;
+        if (!ownsClaim || !versionOk || !notExpired) {
+          const reason =
+            !versionOk
+              ? activeSub
+                ? "subscription_active"
+                : "subscription_changed"
+              : !notExpired
+                ? "ttl_elapsed"
+                : row.status === "expiring" && row.close_reason
+                  ? row.close_reason
+                  : "claim_lost";
+          if (
+            row.status === "ready" &&
+            row.provider_session_id &&
+            row.provider_session_id !== sessionId
+          ) {
+            // Gebundene fremde Sitzung bleibt unberührt; nur die eigene
+            // nicht übernommene Sitzung wird beendet.
+            return { kind: "stale_expire", reason, transitioned: false, attempt: row };
+          }
+          const effectiveReason =
+            row.status === "expiring" && row.close_reason ? row.close_reason : reason;
+          const transition = run(
+            `UPDATE checkout_attempts
+             SET status = 'expiring', provider_session_id = COALESCE(provider_session_id, ?),
+                 close_reason = COALESCE(close_reason, ?),
+                 claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
+             WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}
+               AND (provider_session_id IS NULL OR provider_session_id = ?)`,
+            sessionId,
+            effectiveReason,
+            nowText,
+            row.id,
+            sessionId,
+          );
+          return {
+            kind: "stale_expire",
+            reason: effectiveReason,
+            transitioned: Number(transition.changes ?? 0) === 1,
+            attempt: row,
+          };
+        }
+        // Atomare Bindung: Zustand und Version müssen exakt dem Ausgangsstand
+        // des Vorgangs entsprechen; parallel bleibt höchstens eine Bindung.
+        const updatedSub = run(
+          `UPDATE subscriptions
+           SET status = 'pending', provider = 'stripe', channel = 'web',
+               coupon_id = COALESCE(?, coupon_id), state_version = state_version + 1, updated_at = ?
+           WHERE user_id = ? AND state_version = ? AND provider = ?
+             AND provider_subscription_id IS ?`,
+          row.coupon_id,
+          nowText,
+          params.userId,
+          row.subscription_state_version,
+          current.provider,
+          current.provider_subscription_id,
+        );
+        if (Number(updatedSub.changes ?? 0) !== 1) {
+          throw new Error("checkout subscription state changed");
+        }
+        const updatedAttempt = run(
+          `UPDATE checkout_attempts
+           SET status = 'ready', provider_session_id = ?, provider_session_url = ?,
+               claim_owner = NULL, claim_expires_at = NULL,
+               subscription_state_version = subscription_state_version + 1,
+               updated_at = ?, last_error = NULL
+           WHERE id = ? AND status = 'creating' AND claim_owner = ?`,
+          sessionId,
+          sessionUrl,
+          nowText,
+          row.id,
+          owner,
+        );
+        if (Number(updatedAttempt.changes ?? 0) !== 1) {
+          throw new Error("checkout attempt claim lost");
+        }
+        return { kind: "bound", attempt: getCheckoutAttempt(row.id)! };
+      });
+    } catch (error) {
+      console.error("stripe checkout state update failed", error);
+      run(
+        `UPDATE checkout_attempts
+         SET status = 'expiring', provider_session_id = COALESCE(provider_session_id, ?),
+             close_reason = COALESCE(close_reason, 'local_state_error'),
+             claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
+         WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+        sessionId,
+        nowText,
+        attempt.id,
+      );
+      const expired = await expireStripeCheckoutSession(sessionId);
+      if (expired) {
+        transaction(() => completeCheckoutAttemptExpiryTx(attempt.id, "local_state_error", nowText));
+      } else {
+        run(
+          `UPDATE checkout_attempts
+           SET expiry_attempts = expiry_attempts + 1, last_error = 'expire_failed', updated_at = ?
+           WHERE id = ? AND status = 'expiring'`,
+          nowText,
+          attempt.id,
+        );
+      }
+      return {
+        ok: false,
+        code: "provider_error",
+        message: "Der Zahlungsdienstleister ist derzeit nicht erreichbar.",
+        ...checkoutAttemptMeta(attempt),
+      };
+    }
+
+    if (final.kind === "bound" || final.kind === "existing_success") {
+      return {
+        ok: true,
+        url: final.attempt.provider_session_url!,
+        sessionId: final.attempt.provider_session_id!,
+        ...checkoutAttemptMeta(final.attempt),
+        expiresAt: final.attempt.expires_at,
+        resumed: final.kind === "existing_success",
+      };
+    }
+    if (final.kind === "deferred_to_owner") {
+      return {
+        ok: false,
+        code: "in_progress",
+        message: "Ein Checkout wird bereits erstellt. Bitte lade die Seite neu.",
+        ...checkoutAttemptMeta(final.attempt),
+      };
+    }
+
+    // Lokaler Zustand wurde zwischenzeitlich geändert oder die Sitzung ist
+    // nicht mehr gültig. Aktuellen Fachzustand bewahren, nur die eigene nicht
+    // übernommene Sitzung beenden, niemals eine URL liefern.
+    const expired = await expireStripeCheckoutSession(sessionId);
+    if (final.transitioned) {
+      if (expired) {
+        transaction(() => completeCheckoutAttemptExpiryTx(attempt.id, final.reason, nowText));
+      } else {
+        run(
+          `UPDATE checkout_attempts
+           SET status = 'expiring', close_reason = COALESCE(close_reason, ?),
+               expiry_attempts = expiry_attempts + 1, last_error = 'expire_failed', updated_at = ?
+           WHERE id = ? AND status = 'expiring'`,
+          final.reason,
+          nowText,
+          attempt.id,
+        );
+      }
+    }
+    return {
+      ok: false,
+      code: "stale",
+      message: "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.",
+      ...checkoutAttemptMeta(attempt),
+    };
+  }
+
+  return {
+    ok: false,
+    code: "provider_error",
+    message: "Der Zahlungsdienstleister ist derzeit nicht erreichbar.",
+  };
 }
 
 function stripeLocale(locale: string) {
@@ -1113,6 +1839,9 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
           owner,
         );
         if (Number(marked.changes ?? 0) !== 1) throw new ClaimLostError();
+        if (event.type === "checkout.session.completed" && typeof object.id === "string") {
+          closeCheckoutAttemptBySessionTx(object.id, note, nowText);
+        }
         return {
           stale: true as const,
           ambiguous: false as const,
@@ -1134,6 +1863,9 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
           owner,
         );
         if (Number(marked.changes ?? 0) !== 1) throw new ClaimLostError();
+        if (event.type === "checkout.session.completed" && typeof object.id === "string") {
+          closeCheckoutAttemptBySessionTx(object.id, note, nowText);
+        }
         return {
           stale: false as const,
           ambiguous: true as const,
@@ -1478,6 +2210,19 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         }
       }
 
+      // WP-01 R5: Ein offener Checkout-Vorgang endet mit der bestätigten
+      // Sitzung (completed) oder wird nach jeder Abo-Änderung zur
+      // Anbieter-Ablaufbestätigung vorgemerkt, damit weder eine zweite
+      // nutzbare Sitzung noch eine stille Doppelbuchung zurückbleibt.
+      closeCheckoutAttemptsForSubscriptionTx(userId, {
+        completedSessionId:
+          event.type === "checkout.session.completed" && typeof object.id === "string"
+            ? object.id
+            : null,
+        reason: "subscription_changed",
+        at: nowText,
+      });
+
       // Fehler nach fachlicher Änderung/Outbox-Schreiben: alles in dieser
       // Transaktion wird zurückgerollt, auch der Marker.
       options.hooks?.beforeCommit?.();
@@ -1738,6 +2483,11 @@ export async function reconcileCheckoutSession(
         // ausstehender Checkout darf spätere Stripe-Ereignisse nicht blockieren.
         markSubscriptionWatermark(userId, watermark);
       }
+      closeCheckoutAttemptsForSubscriptionTx(userId, {
+        completedSessionId: session.id ?? sessionId,
+        reason: "subscription_changed",
+        at: nowIso(),
+      });
     });
   } catch (error) {
     if (error instanceof SubscriptionStateChangedError) return { ok: false, code: "stale", message: staleMessage };
@@ -1931,6 +2681,9 @@ export type PaymentRecoverySummary = {
   mailsFailed: number;
   pendingEventsRemaining: number;
   openMailsRemaining: number;
+  checkoutAttemptsClosed: number;
+  checkoutAttemptsExpiryFailed: number;
+  openCheckoutAttempts: number;
 };
 
 /**
@@ -1969,6 +2722,9 @@ export async function runPaymentRecovery(options: {
     mailsFailed: 0,
     pendingEventsRemaining: 0,
     openMailsRemaining: 0,
+    checkoutAttemptsClosed: 0,
+    checkoutAttemptsExpiryFailed: 0,
+    openCheckoutAttempts: 0,
   };
 
   transaction(() => {
@@ -2037,6 +2793,30 @@ export async function runPaymentRecovery(options: {
       summary.ambiguous++;
     }
   });
+
+  // WP-01 R5: Abgelaufene oder vorgemerkte Checkout-Vorgänge über den Anbieter
+  // beenden. Schlägt die Bestätigung fehl, bleibt der Vorgang sichtbar
+  // `expiring` und blockiert neue Sitzungen bis zur Bestätigung.
+  transaction(() => {
+    run(
+      `UPDATE checkout_attempts
+       SET status = 'expiring', close_reason = COALESCE(close_reason, 'ttl_elapsed'),
+           claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
+       WHERE status IN ('creating', 'ready') AND expires_at <= ?`,
+      nowText,
+      nowText,
+    );
+  });
+  const checkoutExpiries = all<CheckoutAttemptRow>(
+    `SELECT * FROM checkout_attempts WHERE status = 'expiring'
+     ORDER BY created_at ASC, id ASC LIMIT ?`,
+    batchLimit,
+  );
+  for (const attempt of checkoutExpiries) {
+    const result = await performAttemptExpiry(attempt, attempt.close_reason ?? "ttl_elapsed", now);
+    if (result.ok) summary.checkoutAttemptsClosed++;
+    else summary.checkoutAttemptsExpiryFailed++;
+  }
 
   // Pro Lauf wird jede Ereignis-ID höchstens einmal ausgewählt. Fällige
   // Vorgänge werden nach ihrem nächsten Versuchszeitpunkt und Alter geordnet,
@@ -2150,6 +2930,12 @@ export async function runPaymentRecovery(options: {
       `SELECT COUNT(*) AS count FROM outbox_emails
        WHERE status IN ('queued', 'failed') AND kind IN ('subscription', 'system')
          AND (correlation_id IS NOT NULL OR dedupe_key LIKE 'mail:%')`,
+    )?.count ?? 0,
+  );
+  summary.openCheckoutAttempts = Number(
+    get<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM checkout_attempts
+       WHERE status IN ('creating', 'ready', 'expiring')`,
     )?.count ?? 0,
   );
   return summary;
