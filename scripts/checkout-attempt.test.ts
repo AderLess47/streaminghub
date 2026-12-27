@@ -22,6 +22,10 @@ process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_local_r5";
 const { all, get, nowIso, run } = await import("@/lib/db");
 const {
   CHECKOUT_ATTEMPT_TTL_MS,
+  CHECKOUT_EXPIRY_CLAIM_LEASE_MS,
+  CHECKOUT_PROVIDER_KEY_WINDOW_MS,
+  CHECKOUT_RECOVERY_BASE_DELAY_MS,
+  MAX_CHECKOUT_EXPIRY_ATTEMPTS,
   applyStripeEvent,
   cancelCheckoutAttempt,
   createWebCheckout,
@@ -43,7 +47,7 @@ async function check(name: string, body: () => Promise<void> | void) {
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     results.push({ name, ok: false, detail });
-    console.log(`  \u2717 ${name}\n      ${detail.split("\n")[0]}`);
+    console.log(`  \u2717 ${name}\n      ${detail.split("\n").join("\n      ")}`);
   } finally {
     __setSessionUser(null);
   }
@@ -146,15 +150,39 @@ function attemptRows(userId: string) {
     close_reason: string | null;
     expiry_attempts: number;
     last_error: string | null;
+    provider_result_unknown: number;
+    provider_attempts: number;
+    expiry_claim_owner: string | null;
+    expiry_claim_expires_at: string | null;
+    next_attempt_at: string | null;
+    auto_retry_exhausted: number;
   }>(
     `SELECT id, status, interval, price_id, coupon_id, email, locale,
             consent_accepted_at, consent_version, idempotency_key,
             provider_session_id, provider_session_url, claim_owner, claim_expires_at,
             subscription_state_version, expires_at, closed_at, close_reason,
-            expiry_attempts, last_error
+            expiry_attempts, last_error, provider_result_unknown, provider_attempts,
+            expiry_claim_owner, expiry_claim_expires_at, next_attempt_at,
+            auto_retry_exhausted
      FROM checkout_attempts WHERE user_id = ? ORDER BY created_at ASC, id ASC`,
     userId,
   );
+}
+
+/** Simuliert einen echten Prozessneustart: Verbindung schließen und DB-Init
+ *  erneut durchlaufen (inklusive reconcileCheckoutAttemptsLocked). */
+function simulateRestart() {
+  const cache = globalThis as typeof globalThis & {
+    __streaminghubDb?: { close?: () => void };
+    __streaminghubStatements?: Map<string, unknown>;
+  };
+  try {
+    cache.__streaminghubDb?.close?.();
+  } catch {
+    // Verbindung bereits geschlossen.
+  }
+  delete cache.__streaminghubDb;
+  delete cache.__streaminghubStatements;
 }
 
 function subscriptionRow(userId: string) {
@@ -212,10 +240,14 @@ function createProvider() {
   const expireCalls: string[] = [];
   let successfulExpires = 0;
   let failExpire = false;
+  const failExpireIds = new Set<string>();
   let networkFailNextCreate = 0;
   let failNextCreateStatus = 0;
   let onCreate:
     | ((ctx: ProviderHookContext) => Promise<Response | null> | Response | null)
+    | null = null;
+  let onExpire:
+    | ((sessionId: string) => Promise<Response | null> | Response | null)
     | null = null;
   let onSessionGet: ((sessionId: string) => Promise<Response | null> | Response | null) | null =
     null;
@@ -257,7 +289,16 @@ function createProvider() {
       if (failNextCreateStatus > 0) {
         const status = failNextCreateStatus;
         failNextCreateStatus = 0;
-        return jsonResponse({ error: { message: "simulierter Anbieterfehler" } }, status);
+        return jsonResponse(
+          {
+            error: {
+              type: status >= 500 ? "api_error" : "invalid_request_error",
+              code: status === 409 ? "idempotency_error" : "simulated_error",
+              message: "simulierter Anbieterfehler",
+            },
+          },
+          status,
+        );
       }
       const session = defaultSession(key, bodyText);
       return jsonResponse({ id: session.id, url: session.url });
@@ -267,7 +308,11 @@ function createProvider() {
         url.split("/v1/checkout/sessions/")[1].split("/expire")[0],
       );
       expireCalls.push(id);
-      if (failExpire) {
+      if (onExpire) {
+        const custom = await onExpire(id);
+        if (custom) return custom;
+      }
+      if (failExpire || failExpireIds.has(id)) {
         return jsonResponse({ error: { code: "api_error", message: "expire nicht bestätigt" } }, 500);
       }
       const session = sessionsById.get(id);
@@ -333,6 +378,23 @@ function createProvider() {
     },
     setFailNextCreateStatus(status: number) {
       failNextCreateStatus = status;
+    },
+    persistSession(key: string, bodyText: string) {
+      return defaultSession(key, bodyText);
+    },
+    dropProviderKey(key: string) {
+      // Simuliert den Ablauf des Anbieter-Idempotenzschlüssels: die alte
+      // Sitzung bleibt wirksam, eine neue Anfrage mit demselben Schlüssel
+      // würde jedoch eine neue Sitzung erzeugen.
+      sessionsByKey.delete(key);
+    },
+    setFailExpireFor(ids: string[]) {
+      failExpireIds.clear();
+      for (const id of ids) failExpireIds.add(id);
+    },
+    distinctKeys: () => new Set(createKeys).size,
+    setOnExpire(hook: ((sessionId: string) => Promise<Response | null> | Response | null) | null) {
+      onExpire = hook;
     },
     setOnCreate(
       hook: ((ctx: ProviderHookContext) => Promise<Response | null> | Response | null) | null,
@@ -1331,6 +1393,1193 @@ await check("R5-Route: Konten, Verträge und Zustimmungen bleiben getrennt", asy
     assert.equal(attemptRows("route-account-a")[0].status, "completed");
     assert.equal(attemptRows("route-account-b")[0].status, "ready");
     assert.equal(outboxCount(), 1);
+  });
+});
+
+/* ------------------- WP-01 R6: R5-01-Regressionstests ------------------ */
+
+async function loseProviderResponse(
+  provider: ReturnType<typeof createProvider>,
+  userId: string,
+  now: number,
+  extra: { couponId?: string | null; interval?: "month" | "year" } = {},
+) {
+  provider.setOnCreate(async ({ key, bodyText }) => {
+    // Anbieter erstellt die Sitzung erfolgreich; die Antwort geht verloren.
+    // Die Sitzung bleibt beim Anbieter bestehen und wird nicht entfernt.
+    provider.persistSession(key, bodyText);
+    throw new Error("Antwortverlust nach Anbietererfolg");
+  });
+  const lost = await createWebCheckout({
+    userId,
+    email: `${userId}@example.test`,
+    locale: "de",
+    now,
+    ...extra,
+  });
+  assert.equal(lost.ok, false);
+  assert.equal(!lost.ok && lost.code, "provider_error");
+  provider.setOnCreate(null);
+  return lost;
+}
+
+async function lostResponseThenErrorCase(status: number, userId: string) {
+  seedUser(userId);
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 10, 0, 0);
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, userId, t0);
+    const afterLoss = attemptRows(userId);
+    assert.equal(afterLoss.length, 1);
+    assert.equal(afterLoss[0].status, "creating");
+    assert.equal(afterLoss[0].provider_result_unknown, 1);
+    assert.equal(afterLoss[0].provider_session_id, null);
+    assert.equal(afterLoss[0].claim_owner, null);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+
+    // Wiederholung erhält einen Fehler, bevor der Anbieter die bestehende
+    // Sitzung zurückliefert. Das frühere unbekannte Ergebnis bleibt bestehen.
+    provider.setFailNextCreateStatus(status);
+    const retry = await createWebCheckout({
+      userId,
+      email: `${userId}@example.test`,
+      locale: "de",
+      now: t0 + 1_000,
+    });
+    assert.equal(retry.ok, false);
+    assert.equal(!retry.ok && retry.code, "provider_error");
+    const afterFailure = attemptRows(userId);
+    assert.equal(afterFailure.length, 1, "kein neuer Vorgang und kein neuer Schlüssel");
+    assert.equal(afterFailure[0].status, "creating", "nicht als failed freigegeben");
+    assert.equal(afterFailure[0].provider_result_unknown, 1);
+    assert.equal(afterFailure[0].idempotency_key, afterLoss[0].idempotency_key);
+    assert.equal(afterFailure[0].claim_owner, null);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(provider.expireCalls.length, 0);
+
+    // Erst der erfolgreiche idempotente Abruf klärt das Ergebnis.
+    const resolved = await createWebCheckout({
+      userId,
+      email: `${userId}@example.test`,
+      locale: "de",
+      now: t0 + 2_000,
+    });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.ok && resolved.sessionId, "cs_1");
+    const final = attemptRows(userId);
+    assert.equal(final.length, 1);
+    assert.equal(final[0].status, "ready");
+    assert.equal(final[0].provider_result_unknown, 0);
+    assert.equal(final[0].provider_session_id, "cs_1");
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    console.log(
+      `MESSUNG r6-lost-http-${status}: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+}
+
+await check("R6/R5-01-A: Erfolg → Antwortverlust → HTTP 503 → Retry hält Schlüssel und Sitzung stabil", () =>
+  lostResponseThenErrorCase(503, "r6-lost-503"));
+await check("R6/R5-01-B: Erfolg → Antwortverlust → HTTP 500 → Retry hält Schlüssel und Sitzung stabil", () =>
+  lostResponseThenErrorCase(500, "r6-lost-500"));
+await check("R6/R5-01-C: Erfolg → Antwortverlust → HTTP 429 → Retry hält Schlüssel und Sitzung stabil", () =>
+  lostResponseThenErrorCase(429, "r6-lost-429"));
+
+await check("R6/R5-01-D: Erfolg → Antwortverlust → Couponwechsel beendet alte Sitzung vor neuem Vorgang", async () => {
+  seedUser("r6-coupon");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 11, 0, 0);
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, "r6-coupon", t0, { couponId: null });
+    const changed = await createWebCheckout({
+      userId: "r6-coupon",
+      email: "r6-coupon@example.test",
+      locale: "de",
+      couponId: "coupon_conv_r5",
+      now: t0 + 1_000,
+    });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.ok && changed.sessionId, "cs_2");
+    const attempts = attemptRows("r6-coupon");
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].status, "superseded");
+    assert.equal(attempts[0].close_reason, "parameters_changed");
+    assert.equal(attempts[0].provider_session_id, "cs_1");
+    assert.equal(attempts[1].status, "ready");
+    assert.equal(attempts[1].coupon_id, "coupon_conv_r5");
+    assert.notEqual(attempts[0].idempotency_key, attempts[1].idempotency_key);
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.uniqueSessions(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.deepEqual(provider.expireCalls, ["cs_1"]);
+    assert.equal(provider.createKeys[1], attempts[0].idempotency_key, "alter Schlüssel nur zur Klärung der alten Sitzung");
+    assert.equal(provider.createBodies[1].get("discounts[0][coupon]"), null, "Originalparameter bleiben erhalten");
+    assert.equal(provider.createBodies[2].get("discounts[0][coupon]"), "coupon_conv_r5");
+    console.log(
+      `MESSUNG r6-coupon: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-E: Erfolg → Antwortverlust → Tarifwechsel beendet alte Sitzung vor neuem Vorgang", async () => {
+  seedUser("r6-interval");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 12, 0, 0);
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, "r6-interval", t0, { interval: "month" });
+    const changed = await createWebCheckout({
+      userId: "r6-interval",
+      email: "r6-interval@example.test",
+      locale: "de",
+      interval: "year",
+      now: t0 + 1_000,
+    });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.ok && changed.sessionId, "cs_2");
+    const attempts = attemptRows("r6-interval");
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].status, "superseded");
+    assert.equal(attempts[0].close_reason, "parameters_changed");
+    assert.equal(attempts[1].status, "ready");
+    assert.equal(attempts[1].interval, "year");
+    assert.equal(attempts[1].price_id, "price_year_r5");
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.uniqueSessions(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.deepEqual(provider.expireCalls, ["cs_1"]);
+    assert.equal(provider.createBodies[1].get("line_items[0][price]"), "price_month_r5", "alte Originalparameter");
+    assert.equal(provider.createBodies[2].get("line_items[0][price]"), "price_year_r5");
+    console.log(
+      `MESSUNG r6-interval: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-F: Erfolg → Antwortverlust → Abbruchfunktion klärt alte Sitzung vor Freigabe", async () => {
+  seedUser("r6-abort-lost");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 13, 0, 0);
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, "r6-abort-lost", t0);
+    const canceled = await cancelCheckoutAttempt("r6-abort-lost", { now: t0 + 1_000 });
+    assert.equal(canceled.ok, true);
+    const attempts = attemptRows("r6-abort-lost");
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].status, "aborted");
+    assert.equal(attempts[0].provider_session_id, "cs_1");
+    assert.equal(attempts[0].provider_result_unknown, 0);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 0);
+    assert.deepEqual(provider.expireCalls, ["cs_1"]);
+    console.log(
+      `MESSUNG r6-abort-lost: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-G: Erfolg → Antwortverlust → Prozessneustart setzt denselben Vorgang fort", async () => {
+  seedUser("r6-restart-lost");
+  const provider = createProvider();
+  const t0 = Date.now();
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, "r6-restart-lost", t0);
+    simulateRestart();
+    const afterRestart = attemptRows("r6-restart-lost");
+    assert.equal(afterRestart.length, 1);
+    assert.equal(afterRestart[0].status, "creating");
+    assert.equal(afterRestart[0].provider_result_unknown, 1);
+    const resumed = await createWebCheckout({
+      userId: "r6-restart-lost",
+      email: "r6-restart-lost@example.test",
+      locale: "de",
+      now: Date.now() + 1_000,
+    });
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.ok && resumed.sessionId, "cs_1");
+    const final = attemptRows("r6-restart-lost");
+    assert.equal(final.length, 1);
+    assert.equal(final[0].status, "ready");
+    assert.equal(final[0].idempotency_key, afterRestart[0].idempotency_key);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(provider.expireCalls.length, 0);
+    console.log(
+      `MESSUNG r6-restart-lost: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-H: Erfolg → Antwortverlust → TTL-Ablauf löst über Anbieterklärung ab", async () => {
+  seedUser("r6-ttl-lost");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 14, 0, 0);
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, "r6-ttl-lost", t0);
+    const afterTtl = await createWebCheckout({
+      userId: "r6-ttl-lost",
+      email: "r6-ttl-lost@example.test",
+      locale: "de",
+      now: t0 + CHECKOUT_ATTEMPT_TTL_MS + 1,
+    });
+    assert.equal(afterTtl.ok, true);
+    assert.equal(afterTtl.ok && afterTtl.sessionId, "cs_2");
+    const attempts = attemptRows("r6-ttl-lost");
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].status, "expired");
+    assert.equal(attempts[0].close_reason, "ttl_elapsed");
+    assert.equal(attempts[0].provider_session_id, "cs_1");
+    assert.equal(attempts[1].status, "ready");
+    assert.notEqual(attempts[0].idempotency_key, attempts[1].idempotency_key);
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.uniqueSessions(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.deepEqual(provider.expireCalls, ["cs_1"]);
+    console.log(
+      `MESSUNG r6-ttl-lost: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-I: Erfolg → Antwortverlust → Recovery-Fehler bleibt sichtbar und wird nach Backoff geklärt", async () => {
+  seedUser("r6-recovery-lost");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 15, 0, 0);
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, "r6-recovery-lost", t0);
+    const recoveryAt = t0 + CHECKOUT_ATTEMPT_TTL_MS + 1_000;
+    provider.setFailNextCreateStatus(503);
+    const first = await runPaymentRecovery({ now: recoveryAt, batchLimit: 1 });
+    assert.equal(first.checkoutAttemptsClosed, 0);
+    assert.equal(first.checkoutAttemptsExpiryFailed, 1);
+    let attempts = attemptRows("r6-recovery-lost");
+    assert.equal(attempts[0].status, "expiring");
+    assert.equal(attempts[0].provider_result_unknown, 1);
+    assert.equal(attempts[0].expiry_attempts, 1);
+    assert.equal(attempts[0].provider_session_id, null);
+    assert.equal(
+      attempts[0].next_attempt_at,
+      new Date(recoveryAt + CHECKOUT_RECOVERY_BASE_DELAY_MS).toISOString(),
+    );
+    assert.equal(provider.expireCalls.length, 0);
+
+    const secondAt = recoveryAt + CHECKOUT_RECOVERY_BASE_DELAY_MS + 1;
+    provider.setFailExpire(true);
+    const second = await runPaymentRecovery({ now: secondAt, batchLimit: 1 });
+    assert.equal(second.checkoutAttemptsClosed, 0);
+    assert.equal(second.checkoutAttemptsExpiryFailed, 1);
+    attempts = attemptRows("r6-recovery-lost");
+    assert.equal(attempts[0].status, "expiring");
+    assert.equal(attempts[0].provider_session_id, "cs_1");
+    assert.equal(attempts[0].provider_result_unknown, 0);
+    assert.equal(attempts[0].expiry_attempts, 2);
+    assert.equal(attempts[0].last_error, "expire_failed");
+    assert.equal(
+      attempts[0].next_attempt_at,
+      new Date(secondAt + CHECKOUT_RECOVERY_BASE_DELAY_MS * 2).toISOString(),
+    );
+    assert.deepEqual(provider.expireCalls, ["cs_1"]);
+    const stillBlocked = await createWebCheckout({
+      userId: "r6-recovery-lost",
+      email: "r6-recovery-lost@example.test",
+      locale: "de",
+      now: secondAt + 1,
+    });
+    assert.equal(stillBlocked.ok, false);
+    assert.equal(!stillBlocked.ok && stillBlocked.code, "expiry_failed");
+    assert.equal(provider.distinctKeys(), 1, "kein neuer Schlüssel während ungeklärtem Ablauf");
+    assert.equal(provider.effectiveSessions(), 1);
+    attempts = attemptRows("r6-recovery-lost");
+    assert.equal(attempts[0].status, "expiring");
+    assert.equal(attempts[0].expiry_attempts, 3);
+    assert.ok(attempts[0].next_attempt_at);
+
+    const finalAt = Date.parse(attempts[0].next_attempt_at!) + 1;
+    provider.setFailExpire(false);
+    const third = await runPaymentRecovery({ now: finalAt, batchLimit: 1 });
+    assert.equal(third.checkoutAttemptsClosed, 1);
+    assert.equal(third.checkoutAttemptsExpiryFailed, 0);
+    attempts = attemptRows("r6-recovery-lost");
+    assert.equal(attempts[0].status, "expired");
+    assert.equal(attempts[0].close_reason, "ttl_elapsed");
+    assert.equal(attempts[0].last_error, null);
+    assert.equal(attempts[0].next_attempt_at, null);
+    assert.equal(provider.effectiveSessions(), 0);
+    assert.equal(provider.successfulExpires(), 1);
+
+    const fresh = await createWebCheckout({
+      userId: "r6-recovery-lost",
+      email: "r6-recovery-lost@example.test",
+      locale: "de",
+      now: finalAt + 1,
+    });
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.ok && fresh.sessionId, "cs_2");
+    assert.equal(attemptRows("r6-recovery-lost").length, 2);
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+    console.log(
+      `MESSUNG r6-recovery-lost: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-J: mehrere parallele Wiederholungen eines ungeklärten Vorgangs erzeugen keine zweite Sitzung", async () => {
+  seedUser("r6-parallel-lost");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 16, 0, 0);
+  const started = deferred<void>();
+  const release = deferred<void>();
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, "r6-parallel-lost", t0);
+    const key = attemptRows("r6-parallel-lost")[0].idempotency_key;
+    let hold = true;
+    provider.setOnCreate(async ({ key: callKey }) => {
+      if (hold && callKey === key) {
+        hold = false;
+        started.resolve();
+        await release.promise;
+      }
+      return null;
+    });
+    const first = createWebCheckout({
+      userId: "r6-parallel-lost",
+      email: "r6-parallel-lost@example.test",
+      locale: "de",
+      now: t0 + 1_000,
+    });
+    await started.promise;
+    const second = await createWebCheckout({
+      userId: "r6-parallel-lost",
+      email: "r6-parallel-lost@example.test",
+      locale: "de",
+      now: t0 + 1_001,
+    });
+    assert.equal(second.ok, false);
+    assert.equal(!second.ok && second.code, "in_progress");
+    release.resolve();
+    const firstResult = await first;
+    assert.equal(firstResult.ok, true);
+    assert.equal(firstResult.ok && firstResult.sessionId, "cs_1");
+    const third = await createWebCheckout({
+      userId: "r6-parallel-lost",
+      email: "r6-parallel-lost@example.test",
+      locale: "de",
+      now: t0 + 2_000,
+    });
+    assert.equal(third.ok, true);
+    assert.equal(third.ok && third.sessionId, "cs_1");
+    assert.equal(third.ok && third.resumed, true);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(provider.expireCalls.length, 0);
+    assert.equal(attemptRows("r6-parallel-lost").length, 1);
+    assert.equal(attemptRows("r6-parallel-lost")[0].status, "ready");
+    console.log(
+      `MESSUNG r6-parallel-lost: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-K: eindeutige Nichterstellung gibt Vorgang frei und erlaubt legitimen neuen Checkout", async () => {
+  seedUser("r6-definitive-fail");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 17, 0, 0);
+  await provider.withProvider(async () => {
+    provider.setFailNextCreateStatus(400);
+    const failed = await createWebCheckout({
+      userId: "r6-definitive-fail",
+      email: "r6-definitive-fail@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(!failed.ok && failed.code, "provider_error");
+    let attempts = attemptRows("r6-definitive-fail");
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].status, "failed");
+    assert.equal(attempts[0].close_reason, "provider_error");
+    assert.equal(attempts[0].provider_result_unknown, 0);
+    assert.equal(provider.uniqueSessions(), 0);
+
+    const legitimate = await createWebCheckout({
+      userId: "r6-definitive-fail",
+      email: "r6-definitive-fail@example.test",
+      locale: "de",
+      now: t0 + 1_000,
+    });
+    assert.equal(legitimate.ok, true);
+    assert.equal(legitimate.ok && legitimate.sessionId, "cs_1");
+    attempts = attemptRows("r6-definitive-fail");
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].status, "failed");
+    assert.equal(attempts[1].status, "ready");
+    assert.notEqual(attempts[0].idempotency_key, attempts[1].idempotency_key);
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(provider.expireCalls.length, 0);
+    console.log(
+      `MESSUNG r6-definitive-fail: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-L: bestätigter Ablauf erlaubt legitimen neuen Checkout ohne zweite wirksame Sitzung", async () => {
+  seedUser("r6-confirmed-expiry");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 18, 0, 0);
+  await provider.withProvider(async () => {
+    const first = await createWebCheckout({
+      userId: "r6-confirmed-expiry",
+      email: "r6-confirmed-expiry@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.ok && first.sessionId, "cs_1");
+    const next = await createWebCheckout({
+      userId: "r6-confirmed-expiry",
+      email: "r6-confirmed-expiry@example.test",
+      locale: "de",
+      now: t0 + CHECKOUT_ATTEMPT_TTL_MS + 1,
+    });
+    assert.equal(next.ok, true);
+    assert.equal(next.ok && next.sessionId, "cs_2");
+    const attempts = attemptRows("r6-confirmed-expiry");
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].status, "expired");
+    assert.equal(attempts[0].close_reason, "ttl_elapsed");
+    assert.equal(attempts[1].status, "ready");
+    assert.notEqual(attempts[0].idempotency_key, attempts[1].idempotency_key);
+    assert.deepEqual(provider.expireCalls, ["cs_1"]);
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.uniqueSessions(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+    console.log(
+      `MESSUNG r6-confirmed-expiry: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-M: unklarer Vorgang bleibt bei Aktivierung und Kündigung des Abonnements kontrolliert", async () => {
+  seedUser("r6-m-activate");
+  seedUser("r6-m-cancel");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 19, 0, 0);
+  await provider.withProvider(async () => {
+    // Teil 1: Aktivierung zwischen Antwortverlust und Klärung.
+    await loseProviderResponse(provider, "r6-m-activate", t0);
+    const activated = await applyStripeEvent({
+      id: "evt_r6_m_activate",
+      type: "customer.subscription.updated",
+      created: Math.floor(Date.now() / 1000) + 100,
+      data: {
+        object: {
+          id: "sub_r6_activated",
+          customer: "cus_r6_activated",
+          status: "active",
+          current_period_end: Math.floor(Date.now() / 1000) + 30 * 86_400,
+          metadata: { userId: "r6-m-activate" },
+        },
+      },
+    });
+    assert.equal(activated.handled, true);
+    let attempts = attemptRows("r6-m-activate");
+    assert.equal(attempts[0].status, "expiring");
+    assert.equal(attempts[0].provider_result_unknown, 1);
+    assert.equal(subscriptionRow("r6-m-activate")!.status, "active");
+    const activeBlocked = await createWebCheckout({
+      userId: "r6-m-activate",
+      email: "r6-m-activate@example.test",
+      locale: "de",
+      now: t0 + 1_000,
+    });
+    assert.equal(activeBlocked.ok, false);
+    assert.equal(!activeBlocked.ok && activeBlocked.code, "already_active");
+    assert.equal(provider.distinctKeys(), 1);
+    const recovered = await runPaymentRecovery({ now: t0 + 2_000, batchLimit: 1 });
+    assert.equal(recovered.checkoutAttemptsClosed, 1);
+    attempts = attemptRows("r6-m-activate");
+    assert.equal(attempts[0].status, "superseded");
+    assert.equal(attempts[0].close_reason, "subscription_changed");
+    assert.equal(provider.effectiveSessions(), 0);
+    assert.equal(subscriptionRow("r6-m-activate")!.status, "active");
+    assert.equal(subscriptionRow("r6-m-activate")!.provider_subscription_id, "sub_r6_activated");
+
+    // Teil 2: Kündigung zwischen Antwortverlust und Klärung; fehlgeschlagene
+    // Ablaufbestätigung blockiert neue Sitzung, Erfolg gibt kontrolliert frei.
+    await loseProviderResponse(provider, "r6-m-cancel", t0);
+    const canceled = await applyStripeEvent({
+      id: "evt_r6_m_cancel",
+      type: "customer.subscription.updated",
+      created: Math.floor(Date.now() / 1000) + 200,
+      data: {
+        object: {
+          id: "sub_r6_canceled",
+          customer: "cus_r6_canceled",
+          status: "canceled",
+          current_period_end: Math.floor(Date.now() / 1000) + 30 * 86_400,
+          metadata: { userId: "r6-m-cancel" },
+        },
+      },
+    });
+    assert.equal(canceled.handled, true);
+    assert.equal(subscriptionRow("r6-m-cancel")!.status, "canceled");
+    provider.setFailExpire(true);
+    const blocked = await createWebCheckout({
+      userId: "r6-m-cancel",
+      email: "r6-m-cancel@example.test",
+      locale: "de",
+      now: t0 + 1_000,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(!blocked.ok && blocked.code, "expiry_failed");
+    attempts = attemptRows("r6-m-cancel");
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].status, "expiring");
+    assert.equal(attempts[0].expiry_attempts, 1);
+    assert.equal(subscriptionRow("r6-m-cancel")!.status, "canceled");
+    assert.equal(provider.distinctKeys(), 2);
+    assert.equal(provider.effectiveSessions(), 1);
+
+    provider.setFailExpire(false);
+    const freed = await createWebCheckout({
+      userId: "r6-m-cancel",
+      email: "r6-m-cancel@example.test",
+      locale: "de",
+      now: t0 + 2_000,
+    });
+    assert.equal(freed.ok, true);
+    assert.equal(freed.ok && freed.sessionId, "cs_3");
+    attempts = attemptRows("r6-m-cancel");
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].status, "superseded");
+    assert.equal(attempts[1].status, "ready");
+    assert.notEqual(attempts[0].idempotency_key, attempts[1].idempotency_key);
+    assert.equal(provider.distinctKeys(), 3);
+    assert.equal(provider.effectiveSessions(), 1);
+    console.log(
+      `MESSUNG r6-m-activate-cancel: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length}`,
+    );
+  });
+});
+
+await check("R6/R5-01-N: überschrittenes Schlüssel-Zeitfenster erzeugt keine neue Sitzung und bleibt sichtbar ungeklärt", async () => {
+  seedUser("r6-key-window");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 1, 20, 0, 0);
+  await provider.withProvider(async () => {
+    await loseProviderResponse(provider, "r6-key-window", t0);
+    const attempt = attemptRows("r6-key-window")[0];
+    // Anbieter kennt den alten Idempotenzschlüssel nach seinem Ablauf nicht
+    // mehr; eine erneute POST-Anfrage würde eine zweite Sitzung erzeugen.
+    provider.dropProviderKey(attempt.idempotency_key);
+    const beyond = t0 + CHECKOUT_PROVIDER_KEY_WINDOW_MS + 1;
+    const blocked = await createWebCheckout({
+      userId: "r6-key-window",
+      email: "r6-key-window@example.test",
+      locale: "de",
+      now: beyond,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(!blocked.ok && blocked.code, "expiry_failed");
+    const rows = attemptRows("r6-key-window");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].status, "expiring");
+    assert.equal(rows[0].close_reason, "provider_unresolved");
+    assert.equal(rows[0].provider_result_unknown, 1);
+    assert.equal(rows[0].auto_retry_exhausted, 1);
+    assert.equal(rows[0].next_attempt_at, null);
+    assert.equal(rows[0].last_error, "idempotency_key_window_exceeded");
+    assert.equal(rows[0].provider_attempts, 1);
+    assert.equal(provider.createKeys.length, 1, "kein POST mit abgelaufenem Schlüssel");
+    assert.equal(provider.expireCalls.length, 0);
+    assert.equal(provider.distinctKeys(), 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1, "alte Sitzung bleibt bis externer Klärung sichtbar");
+
+    const recovery = await runPaymentRecovery({ now: beyond + 1_000, batchLimit: 10 });
+    assert.equal(recovery.checkoutAttemptsClosed, 0);
+    assert.equal(recovery.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(recovery.checkoutAttemptsUnresolved, 1);
+    assert.equal(recovery.openCheckoutAttempts, 1);
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.expireCalls.length, 0);
+
+    const again = await createWebCheckout({
+      userId: "r6-key-window",
+      email: "r6-key-window@example.test",
+      locale: "de",
+      now: beyond + 2_000,
+    });
+    assert.equal(again.ok, false);
+    assert.equal(!again.ok && again.code, "expiry_failed");
+    assert.equal(provider.createKeys.length, 1);
+    assert.equal(provider.uniqueSessions(), 1);
+    assert.equal(provider.effectiveSessions(), 1);
+    assert.equal(attemptRows("r6-key-window").length, 1);
+    console.log(
+      `MESSUNG r6-key-window: schluessel=${provider.distinctKeys()} sitzungen=${provider.uniqueSessions()} wirksam=${provider.effectiveSessions()} ablauf=${provider.expireCalls.length} ungeklaert=${recovery.checkoutAttemptsUnresolved}`,
+    );
+  });
+});
+
+/* ------------------- WP-01 R6: R5-02-Regressionstests ------------------ */
+
+function seedExpiringAttempt(input: {
+  userId: string;
+  id: string;
+  sessionId: string;
+  createdAt: string;
+  expiresAt: string;
+  closeReason?: string;
+  expiryAttempts?: number;
+  nextAttemptAt?: string | null;
+  expiryClaimOwner?: string | null;
+  expiryClaimExpiresAt?: string | null;
+  autoRetryExhausted?: number;
+  providerResultUnknown?: number;
+  providerAttempts?: number;
+}) {
+  seedUser(input.userId);
+  const createdAt = input.createdAt;
+  run(
+    `INSERT INTO checkout_attempts
+       (id, user_id, provider, interval, price_id, coupon_id, email, locale,
+        consent_accepted_at, consent_version, idempotency_key, status,
+        provider_session_id, provider_session_url, claim_owner, claim_expires_at,
+        subscription_state_version, expires_at, created_at, updated_at, closed_at,
+        close_reason, expiry_attempts, last_error, provider_result_unknown,
+        provider_attempts, expiry_claim_owner, expiry_claim_expires_at,
+        next_attempt_at, auto_retry_exhausted)
+     VALUES (?, ?, 'stripe', 'month', 'price_month_r5', NULL, ?, 'de',
+             '2026-07-01T00:00:00.000Z', '2026-01', ?, ?, ?, ?, NULL, NULL,
+             0, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
+    input.id,
+    input.userId,
+    `${input.userId}@example.test`,
+    `checkout-attempt-${input.id}`,
+    "expiring",
+    input.sessionId,
+    `https://checkout.test/${input.sessionId}`,
+    input.expiresAt,
+    createdAt,
+    createdAt,
+    input.closeReason ?? "ttl_elapsed",
+    input.expiryAttempts ?? 0,
+    input.providerResultUnknown ?? 0,
+    input.providerAttempts ?? 1,
+    input.expiryClaimOwner ?? null,
+    input.expiryClaimExpiresAt ?? null,
+    input.nextAttemptAt ?? null,
+    input.autoRetryExhausted ?? 0,
+  );
+}
+
+await check("R6/R5-02-A: batchLimit=1; dauerhaft fehlerhaftes älteres Konto verdrängt jüngeres erfolgreiches Konto nicht", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 10, 0, 0);
+  const sB = provider.persistSession("seed-a-b", "x");
+  const sC = provider.persistSession("seed-a-c", "x");
+  seedExpiringAttempt({
+    userId: "r6-fair-a-b",
+    id: "att-fair-a-b",
+    sessionId: sB.id,
+    createdAt: new Date(t0 - 2_000).toISOString(),
+    expiresAt: new Date(t0 - 1_500).toISOString(),
+  });
+  seedExpiringAttempt({
+    userId: "r6-fair-a-c",
+    id: "att-fair-a-c",
+    sessionId: sC.id,
+    createdAt: new Date(t0 - 1_000).toISOString(),
+    expiresAt: new Date(t0 - 500).toISOString(),
+  });
+  await provider.withProvider(async () => {
+    provider.setFailExpireFor([sB.id]);
+    const first = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-a-1" });
+    assert.equal(first.checkoutAttemptsClosed, 0);
+    assert.equal(first.checkoutAttemptsExpiryFailed, 1);
+    assert.deepEqual(provider.expireCalls, [sB.id]);
+    let b = attemptRows("r6-fair-a-b")[0];
+    const cBefore = attemptRows("r6-fair-a-c")[0];
+    assert.equal(b.status, "expiring");
+    assert.equal(b.expiry_attempts, 1);
+    assert.equal(b.next_attempt_at, new Date(t0 + CHECKOUT_RECOVERY_BASE_DELAY_MS).toISOString());
+    assert.equal(b.auto_retry_exhausted, 0);
+    assert.equal(cBefore.status, "expiring");
+    assert.equal(cBefore.expiry_attempts, 0);
+    assert.equal(cBefore.next_attempt_at, null);
+
+    const second = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-a-2" });
+    assert.equal(second.checkoutAttemptsClosed, 1);
+    assert.equal(second.checkoutAttemptsExpiryFailed, 0);
+    assert.deepEqual(provider.expireCalls, [sB.id, sC.id]);
+    b = attemptRows("r6-fair-a-b")[0];
+    const c = attemptRows("r6-fair-a-c")[0];
+    assert.equal(b.status, "expiring");
+    assert.equal(b.expiry_attempts, 1);
+    assert.equal(c.status, "expired");
+    assert.equal(c.last_error, null);
+    assert.equal(provider.uniqueSessions(), 2);
+    assert.equal(provider.effectiveSessions(), 1, "nur die noch ungeklärte Sitzung von B ist wirksam");
+    console.log(
+      `MESSUNG r6-fair-a: auswahl=${provider.expireCalls.join(",")} b_versuche=${b.expiry_attempts} c_status=${c.status} wirksam=${provider.effectiveSessions()}`,
+    );
+  });
+});
+
+await check("R6/R5-02-B: mehrere ältere fehlerhafte Konten blockieren jüngeres erfolgreiches Konto nicht", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 11, 0, 0);
+  const s1 = provider.persistSession("seed-b-1", "x");
+  const s2 = provider.persistSession("seed-b-2", "x");
+  const s3 = provider.persistSession("seed-b-3", "x");
+  const sC = provider.persistSession("seed-b-c", "x");
+  seedExpiringAttempt({ userId: "r6-fair-b1", id: "att-fair-b1", sessionId: s1.id, createdAt: new Date(t0 - 4_000).toISOString(), expiresAt: new Date(t0 - 3_000).toISOString() });
+  seedExpiringAttempt({ userId: "r6-fair-b2", id: "att-fair-b2", sessionId: s2.id, createdAt: new Date(t0 - 3_000).toISOString(), expiresAt: new Date(t0 - 2_000).toISOString() });
+  seedExpiringAttempt({ userId: "r6-fair-b3", id: "att-fair-b3", sessionId: s3.id, createdAt: new Date(t0 - 2_000).toISOString(), expiresAt: new Date(t0 - 1_000).toISOString() });
+  seedExpiringAttempt({ userId: "r6-fair-bc", id: "att-fair-bc", sessionId: sC.id, createdAt: new Date(t0 - 1_000).toISOString(), expiresAt: new Date(t0 - 500).toISOString() });
+  await provider.withProvider(async () => {
+    provider.setFailExpireFor([s1.id, s2.id, s3.id]);
+    for (let run = 1; run <= 3; run++) {
+      const summary = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: `fair-b-${run}` });
+      assert.equal(summary.checkoutAttemptsClosed, 0);
+      assert.equal(summary.checkoutAttemptsExpiryFailed, 1);
+    }
+    assert.deepEqual(provider.expireCalls, [s1.id, s2.id, s3.id]);
+    assert.equal(attemptRows("r6-fair-bc")[0].expiry_attempts, 0, "C blieb bis zu seinem fairen Zug unberührt");
+    const cRun = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-b-4" });
+    assert.equal(cRun.checkoutAttemptsClosed, 1);
+    assert.equal(cRun.checkoutAttemptsExpiryFailed, 0);
+    assert.deepEqual(provider.expireCalls, [s1.id, s2.id, s3.id, sC.id]);
+    assert.equal(attemptRows("r6-fair-bc")[0].status, "expired");
+    for (const userId of ["r6-fair-b1", "r6-fair-b2", "r6-fair-b3"]) {
+      const row = attemptRows(userId)[0];
+      assert.equal(row.status, "expiring");
+      assert.equal(row.expiry_attempts, 1);
+      assert.equal(row.auto_retry_exhausted, 0);
+      assert.ok(row.next_attempt_at);
+    }
+    console.log(
+      `MESSUNG r6-fair-b: auswahl=${provider.expireCalls.join(",")} c_status=${attemptRows("r6-fair-bc")[0].status}`,
+    );
+  });
+});
+
+await check("R6/R5-02-C: mehr offene Vorgänge als Batch-Plätze werden über mehrere Läufe vollständig und ohne Doppelarbeit bearbeitet", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 12, 0, 0);
+  const sessions = [1, 2, 3, 4].map((n) => provider.persistSession(`seed-c-${n}`, "x"));
+  sessions.forEach((session, index) => {
+    seedExpiringAttempt({
+      userId: `r6-fair-c${index + 1}`,
+      id: `att-fair-c${index + 1}`,
+      sessionId: session.id,
+      createdAt: new Date(t0 - 10_000 + index * 1_000).toISOString(),
+      expiresAt: new Date(t0 - 5_000 + index * 1_000).toISOString(),
+    });
+  });
+  await provider.withProvider(async () => {
+    const first = await runPaymentRecovery({ now: t0, batchLimit: 2, ownerPrefix: "fair-c-1" });
+    assert.equal(first.checkoutAttemptsClosed, 2);
+    assert.equal(first.openCheckoutAttempts, 2);
+    const second = await runPaymentRecovery({ now: t0, batchLimit: 2, ownerPrefix: "fair-c-2" });
+    assert.equal(second.checkoutAttemptsClosed, 2);
+    assert.equal(second.openCheckoutAttempts, 0);
+    assert.deepEqual(provider.expireCalls, sessions.map((session) => session.id));
+    const third = await runPaymentRecovery({ now: t0, batchLimit: 2, ownerPrefix: "fair-c-3" });
+    assert.equal(third.checkoutAttemptsClosed, 0);
+    assert.equal(third.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(provider.expireCalls.length, 4, "keine Sitzung wird doppelt beendet");
+    for (let index = 1; index <= 4; index++) {
+      const row = attemptRows(`r6-fair-c${index}`)[0];
+      assert.equal(row.status, "expired");
+      assert.equal(row.last_error, null);
+      assert.equal(row.next_attempt_at, null);
+    }
+    console.log(
+      `MESSUNG r6-fair-c: auswahl=${provider.expireCalls.join(",")} offen=${second.openCheckoutAttempts}`,
+    );
+  });
+});
+
+await check("R6/R5-02-D: mehrere unmittelbar aufeinanderfolgende Recovery-Läufe respektieren Fälligkeit und holen Fehler nach", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 13, 0, 0);
+  const sB = provider.persistSession("seed-d-b", "x");
+  const sC = provider.persistSession("seed-d-c", "x");
+  seedExpiringAttempt({ userId: "r6-fair-d-b", id: "att-fair-d-b", sessionId: sB.id, createdAt: new Date(t0 - 2_000).toISOString(), expiresAt: new Date(t0 - 1_000).toISOString() });
+  seedExpiringAttempt({ userId: "r6-fair-d-c", id: "att-fair-d-c", sessionId: sC.id, createdAt: new Date(t0 - 1_000).toISOString(), expiresAt: new Date(t0 - 500).toISOString() });
+  await provider.withProvider(async () => {
+    provider.setFailExpireFor([sB.id]);
+    const run1 = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-d-1" });
+    assert.equal(run1.checkoutAttemptsExpiryFailed, 1);
+    const run2 = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-d-2" });
+    assert.equal(run2.checkoutAttemptsClosed, 1);
+    const run3 = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-d-3" });
+    assert.equal(run3.checkoutAttemptsClosed, 0);
+    assert.equal(run3.checkoutAttemptsExpiryFailed, 0);
+    assert.deepEqual(provider.expireCalls, [sB.id, sC.id]);
+    const dueRow = attemptRows("r6-fair-d-b")[0];
+    assert.equal(dueRow.status, "expiring");
+    assert.equal(dueRow.next_attempt_at, new Date(t0 + CHECKOUT_RECOVERY_BASE_DELAY_MS).toISOString());
+    provider.setFailExpireFor([]);
+    const run4 = await runPaymentRecovery({
+      now: t0 + CHECKOUT_RECOVERY_BASE_DELAY_MS + 1,
+      batchLimit: 1,
+      ownerPrefix: "fair-d-4",
+    });
+    assert.equal(run4.checkoutAttemptsClosed, 1);
+    assert.deepEqual(provider.expireCalls, [sB.id, sC.id, sB.id]);
+    const finalB = attemptRows("r6-fair-d-b")[0];
+    assert.equal(finalB.status, "expired");
+    assert.equal(finalB.expiry_attempts, 1);
+    assert.equal(provider.successfulExpires(), 2);
+    console.log(
+      `MESSUNG r6-fair-d: auswahl=${provider.expireCalls.join(",")} b_status=${finalB.status}`,
+    );
+  });
+});
+
+await check("R6/R5-02-E: zwei überlappende Recovery-Prozesse verarbeiten denselben Vorgang nicht doppelt", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 14, 0, 0);
+  const session = provider.persistSession("seed-e", "x");
+  seedExpiringAttempt({ userId: "r6-fair-e", id: "att-fair-e", sessionId: session.id, createdAt: new Date(t0 - 1_000).toISOString(), expiresAt: new Date(t0 - 500).toISOString() });
+  await provider.withProvider(async () => {
+    const started = deferred<void>();
+    const release = deferred<void>();
+    let hold = true;
+    provider.setOnExpire(async (id) => {
+      if (hold && id === session.id) {
+        hold = false;
+        started.resolve();
+        await release.promise;
+      }
+      return null;
+    });
+    const processA = runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-e-a" });
+    await started.promise;
+    const claimed = attemptRows("r6-fair-e")[0];
+    assert.ok(claimed.expiry_claim_owner, "Prozess A hält eine Expiry-Lease");
+    assert.equal(claimed.expiry_claim_expires_at, new Date(t0 + CHECKOUT_EXPIRY_CLAIM_LEASE_MS).toISOString());
+    const processB = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-e-b" });
+    assert.equal(processB.checkoutAttemptsClosed, 0);
+    assert.equal(processB.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(provider.expireCalls.length, 1, "Prozess B startet keinen zweiten Ablaufaufruf");
+    release.resolve();
+    const resultA = await processA;
+    assert.equal(resultA.checkoutAttemptsClosed, 1);
+    assert.equal(provider.expireCalls.length, 1);
+    assert.equal(provider.successfulExpires(), 1);
+    const final = attemptRows("r6-fair-e")[0];
+    assert.equal(final.status, "expired");
+    assert.equal(final.expiry_claim_owner, null);
+    console.log(
+      `MESSUNG r6-fair-e: ablaufaufrufe=${provider.expireCalls.length} erfolgreich=${provider.successfulExpires()} status=${final.status}`,
+    );
+  });
+});
+
+await check("R6/R5-02-F: Prozessabbruch nach Claim wird nach Lease-Ablauf sicher wiederaufgenommen", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 15, 0, 0);
+  const session = provider.persistSession("seed-f", "x");
+  seedExpiringAttempt({ userId: "r6-fair-f", id: "att-fair-f", sessionId: session.id, createdAt: new Date(t0 - 1_000).toISOString(), expiresAt: new Date(t0 - 500).toISOString() });
+  await provider.withProvider(async () => {
+    await assert.rejects(
+      () =>
+        runPaymentRecovery({
+          now: t0,
+          batchLimit: 1,
+          ownerPrefix: "fair-f-crash",
+          hooks: {
+            afterCheckoutExpiryClaim: () => {
+              throw new Error("simulierter Recovery-Prozessabbruch");
+            },
+          },
+        }),
+      /simulierter Recovery-Prozessabbruch/,
+    );
+    assert.equal(provider.expireCalls.length, 0);
+    const crashed = attemptRows("r6-fair-f")[0];
+    assert.ok(crashed.expiry_claim_owner);
+    assert.equal(crashed.expiry_claim_expires_at, new Date(t0 + CHECKOUT_EXPIRY_CLAIM_LEASE_MS).toISOString());
+    assert.equal(crashed.status, "expiring");
+
+    const whileLeased = await runPaymentRecovery({ now: t0 + 1_000, batchLimit: 1, ownerPrefix: "fair-f-live" });
+    assert.equal(whileLeased.checkoutAttemptsClosed, 0);
+    assert.equal(whileLeased.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(provider.expireCalls.length, 0);
+
+    const resumed = await runPaymentRecovery({
+      now: t0 + CHECKOUT_EXPIRY_CLAIM_LEASE_MS + 1,
+      batchLimit: 1,
+      ownerPrefix: "fair-f-resume",
+    });
+    assert.equal(resumed.checkoutAttemptsClosed, 1);
+    assert.deepEqual(provider.expireCalls, [session.id]);
+    const final = attemptRows("r6-fair-f")[0];
+    assert.equal(final.status, "expired");
+    assert.equal(final.expiry_claim_owner, null);
+    console.log(
+      `MESSUNG r6-fair-f: ablaufaufrufe=${provider.expireCalls.length} status=${final.status} claim_frei=${final.expiry_claim_owner}`,
+    );
+  });
+});
+
+await check("R6/R5-02-G: Neustart mit gespeicherter Fälligkeit setzt die Recovery-Logik fort", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 16, 0, 0);
+  const session = provider.persistSession("seed-g", "x");
+  seedExpiringAttempt({ userId: "r6-fair-g", id: "att-fair-g", sessionId: session.id, createdAt: new Date(t0 - 1_000).toISOString(), expiresAt: new Date(t0 - 500).toISOString() });
+  await provider.withProvider(async () => {
+    provider.setFailExpireFor([session.id]);
+    const first = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-g-1" });
+    assert.equal(first.checkoutAttemptsExpiryFailed, 1);
+    const before = attemptRows("r6-fair-g")[0];
+    const due = before.next_attempt_at!;
+    assert.equal(due, new Date(t0 + CHECKOUT_RECOVERY_BASE_DELAY_MS).toISOString());
+    simulateRestart();
+    const after = attemptRows("r6-fair-g")[0];
+    assert.equal(after.status, "expiring");
+    assert.equal(after.next_attempt_at, due, "Fälligkeit überlebt Prozessneustart");
+    assert.equal(after.expiry_attempts, 1);
+    assert.equal(after.expiry_claim_owner, null);
+    provider.setFailExpireFor([]);
+    const tooEarly = await runPaymentRecovery({ now: Date.parse(due) - 1, batchLimit: 1, ownerPrefix: "fair-g-2" });
+    assert.equal(tooEarly.checkoutAttemptsClosed, 0);
+    assert.equal(provider.expireCalls.length, 1);
+    const dueRun = await runPaymentRecovery({ now: Date.parse(due) + 1, batchLimit: 1, ownerPrefix: "fair-g-3" });
+    assert.equal(dueRun.checkoutAttemptsClosed, 1);
+    assert.deepEqual(provider.expireCalls, [session.id, session.id]);
+    assert.equal(attemptRows("r6-fair-g")[0].status, "expired");
+    console.log(
+      `MESSUNG r6-fair-g: faelligkeit=${due} status=${attemptRows("r6-fair-g")[0].status}`,
+    );
+  });
+});
+
+await check("R6/R5-02-H: noch nicht fällige Vorgänge werden übersprungen", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 17, 0, 0);
+  const session = provider.persistSession("seed-h", "x");
+  const due = new Date(t0 + 60_000).toISOString();
+  seedExpiringAttempt({ userId: "r6-fair-h", id: "att-fair-h", sessionId: session.id, createdAt: new Date(t0 - 1_000).toISOString(), expiresAt: new Date(t0 - 500).toISOString(), nextAttemptAt: due });
+  await provider.withProvider(async () => {
+    const skipped = await runPaymentRecovery({ now: t0, batchLimit: 5, ownerPrefix: "fair-h-1" });
+    assert.equal(skipped.checkoutAttemptsClosed, 0);
+    assert.equal(skipped.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(provider.expireCalls.length, 0);
+    const row = attemptRows("r6-fair-h")[0];
+    assert.equal(row.status, "expiring");
+    assert.equal(row.expiry_attempts, 0);
+    assert.equal(row.next_attempt_at, due);
+    const dueRun = await runPaymentRecovery({ now: Date.parse(due) + 1, batchLimit: 1, ownerPrefix: "fair-h-2" });
+    assert.equal(dueRun.checkoutAttemptsClosed, 1);
+    assert.deepEqual(provider.expireCalls, [session.id]);
+    console.log(
+      `MESSUNG r6-fair-h: faellig=${due} auswahl=${provider.expireCalls.join(",")}`,
+    );
+  });
+});
+
+await check("R6/R5-02-I: Backoff staffelt erneute Fälligkeit nach Fehlversuchen", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 18, 0, 0);
+  const session = provider.persistSession("seed-i", "x");
+  seedExpiringAttempt({ userId: "r6-fair-i", id: "att-fair-i", sessionId: session.id, createdAt: new Date(t0 - 1_000).toISOString(), expiresAt: new Date(t0 - 500).toISOString() });
+  await provider.withProvider(async () => {
+    provider.setFailExpireFor([session.id]);
+    const run1 = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-i-1" });
+    assert.equal(run1.checkoutAttemptsExpiryFailed, 1);
+    let row = attemptRows("r6-fair-i")[0];
+    assert.equal(row.expiry_attempts, 1);
+    assert.equal(row.next_attempt_at, new Date(t0 + CHECKOUT_RECOVERY_BASE_DELAY_MS).toISOString());
+    const firstDue = Date.parse(row.next_attempt_at!);
+
+    const early = await runPaymentRecovery({ now: firstDue - 1, batchLimit: 1, ownerPrefix: "fair-i-2" });
+    assert.equal(early.checkoutAttemptsClosed, 0);
+    assert.equal(early.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(provider.expireCalls.length, 1);
+
+    const run2 = await runPaymentRecovery({ now: firstDue, batchLimit: 1, ownerPrefix: "fair-i-3" });
+    assert.equal(run2.checkoutAttemptsExpiryFailed, 1);
+    row = attemptRows("r6-fair-i")[0];
+    assert.equal(row.expiry_attempts, 2);
+    assert.equal(
+      row.next_attempt_at,
+      new Date(firstDue + CHECKOUT_RECOVERY_BASE_DELAY_MS * 2).toISOString(),
+    );
+    const secondDue = Date.parse(row.next_attempt_at!);
+    provider.setFailExpireFor([]);
+    const waitMore = await runPaymentRecovery({ now: secondDue - 1, batchLimit: 1, ownerPrefix: "fair-i-4" });
+    assert.equal(waitMore.checkoutAttemptsClosed, 0);
+    assert.equal(provider.expireCalls.length, 2);
+    const success = await runPaymentRecovery({ now: secondDue, batchLimit: 1, ownerPrefix: "fair-i-5" });
+    assert.equal(success.checkoutAttemptsClosed, 1);
+    assert.equal(provider.expireCalls.length, 3);
+    row = attemptRows("r6-fair-i")[0];
+    assert.equal(row.status, "expired");
+    assert.equal(row.expiry_attempts, 2);
+    assert.equal(row.last_error, null);
+    console.log(
+      `MESSUNG r6-fair-i: versuche=${row.expiry_attempts} faelligkeiten=${new Date(t0 + CHECKOUT_RECOVERY_BASE_DELAY_MS).toISOString()},${new Date(secondDue).toISOString()} status=${row.status}`,
+    );
+  });
+});
+
+await check("R6/R5-02-J: dauerhaft fehlschlagender Anbieter endet sichtbar ungeklärt und ohne Endlosschleife", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 19, 0, 0);
+  const session = provider.persistSession("seed-j", "x");
+  seedExpiringAttempt({ userId: "r6-fair-j", id: "att-fair-j", sessionId: session.id, createdAt: new Date(t0 - 1_000).toISOString(), expiresAt: new Date(t0 - 500).toISOString() });
+  await provider.withProvider(async () => {
+    provider.setFailExpireFor([session.id]);
+    let now = t0;
+    for (let attempt = 0; attempt < MAX_CHECKOUT_EXPIRY_ATTEMPTS; attempt++) {
+      const summary = await runPaymentRecovery({ now, batchLimit: 1, ownerPrefix: `fair-j-${attempt}` });
+      assert.equal(summary.checkoutAttemptsClosed, 0);
+      assert.equal(summary.checkoutAttemptsExpiryFailed, 1);
+      assert.equal(summary.checkoutAttemptsUnresolved, 1);
+      const row = attemptRows("r6-fair-j")[0];
+      assert.equal(row.status, "expiring");
+      assert.equal(row.expiry_attempts, attempt + 1);
+      assert.equal(row.last_error, "expire_failed");
+      if (attempt < MAX_CHECKOUT_EXPIRY_ATTEMPTS - 1) {
+        assert.equal(row.auto_retry_exhausted, 0);
+        assert.ok(row.next_attempt_at);
+        now = Date.parse(row.next_attempt_at!);
+      } else {
+        assert.equal(row.auto_retry_exhausted, 1);
+        assert.equal(row.next_attempt_at, null);
+      }
+    }
+    assert.equal(provider.expireCalls.length, MAX_CHECKOUT_EXPIRY_ATTEMPTS);
+    const after = await runPaymentRecovery({ now: now + 86_400_000, batchLimit: 10 });
+    assert.equal(after.checkoutAttemptsClosed, 0);
+    assert.equal(after.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(after.checkoutAttemptsUnresolved, 1);
+    assert.equal(after.openCheckoutAttempts, 1);
+    assert.equal(provider.expireCalls.length, MAX_CHECKOUT_EXPIRY_ATTEMPTS, "keine unbegrenzte Wiederholungsschleife");
+    const final = attemptRows("r6-fair-j")[0];
+    assert.equal(final.status, "expiring");
+    assert.equal(final.auto_retry_exhausted, 1);
+    assert.equal(provider.effectiveSessions(), 1, "ungeklärte Sitzung bleibt sichtbar");
+    console.log(
+      `MESSUNG r6-fair-j: versuche=${final.expiry_attempts} erschoepft=${final.auto_retry_exhausted} ungeklaert=${after.checkoutAttemptsUnresolved}`,
+    );
+  });
+});
+
+await check("R6/R5-02-K: erfolgreicher Ablauf nach mehreren Fehlversuchen", async () => {
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 20, 0, 0);
+  const session = provider.persistSession("seed-k", "x");
+  seedExpiringAttempt({ userId: "r6-fair-k", id: "att-fair-k", sessionId: session.id, createdAt: new Date(t0 - 1_000).toISOString(), expiresAt: new Date(t0 - 500).toISOString() });
+  await provider.withProvider(async () => {
+    provider.setFailExpireFor([session.id]);
+    const run1 = await runPaymentRecovery({ now: t0, batchLimit: 1, ownerPrefix: "fair-k-1" });
+    assert.equal(run1.checkoutAttemptsExpiryFailed, 1);
+    const due1 = Date.parse(attemptRows("r6-fair-k")[0].next_attempt_at!);
+    const run2 = await runPaymentRecovery({ now: due1, batchLimit: 1, ownerPrefix: "fair-k-2" });
+    assert.equal(run2.checkoutAttemptsExpiryFailed, 1);
+    const rowBefore = attemptRows("r6-fair-k")[0];
+    assert.equal(rowBefore.expiry_attempts, 2);
+    assert.equal(rowBefore.status, "expiring");
+    provider.setFailExpireFor([]);
+    const due2 = Date.parse(rowBefore.next_attempt_at!);
+    const run3 = await runPaymentRecovery({ now: due2, batchLimit: 1, ownerPrefix: "fair-k-3" });
+    assert.equal(run3.checkoutAttemptsClosed, 1);
+    assert.equal(run3.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(run3.checkoutAttemptsUnresolved, 0);
+    const final = attemptRows("r6-fair-k")[0];
+    assert.equal(final.status, "expired");
+    assert.equal(final.expiry_attempts, 2);
+    assert.equal(final.last_error, null);
+    assert.equal(final.next_attempt_at, null);
+    assert.equal(final.auto_retry_exhausted, 0);
+    assert.equal(provider.expireCalls.length, 3);
+    assert.equal(provider.successfulExpires(), 1);
+    assert.equal(provider.effectiveSessions(), 0);
+    console.log(
+      `MESSUNG r6-fair-k: versuche=${final.expiry_attempts} ablaufaufrufe=${provider.expireCalls.length} status=${final.status}`,
+    );
+  });
+});
+
+await check("R6/R5-02-L: gleichzeitige Webhook-Verarbeitung und Recovery erhalten den Fachzustand", async () => {
+  seedUser("r6-fair-l");
+  const provider = createProvider();
+  const t0 = Date.UTC(2026, 7, 2, 21, 0, 0);
+  await provider.withProvider(async () => {
+    const created = await createWebCheckout({
+      userId: "r6-fair-l",
+      email: "r6-fair-l@example.test",
+      locale: "de",
+      now: t0,
+    });
+    assert.equal(created.ok, true);
+    assert.equal(created.ok && created.sessionId, "cs_1");
+    const started = deferred<void>();
+    const release = deferred<void>();
+    let hold = true;
+    provider.setOnExpire(async (id) => {
+      if (hold && id === "cs_1") {
+        hold = false;
+        started.resolve();
+        await release.promise;
+      }
+      return null;
+    });
+    const recoveryPromise = runPaymentRecovery({
+      now: t0 + CHECKOUT_ATTEMPT_TTL_MS + 1_000,
+      batchLimit: 1,
+      ownerPrefix: "fair-l-recovery",
+    });
+    await started.promise;
+    const webhook = await applyStripeEvent({
+      id: "evt_r6_fair_l",
+      type: "customer.subscription.updated",
+      created: Math.floor(t0 / 1000) + 100,
+      data: {
+        object: {
+          id: "sub_r6_fair_l",
+          customer: "cus_r6_fair_l",
+          status: "active",
+          current_period_end: Math.floor(Date.now() / 1000) + 30 * 86_400,
+          metadata: { userId: "r6-fair-l" },
+        },
+      },
+    });
+    assert.equal(webhook.handled, true);
+    assert.equal(subscriptionRow("r6-fair-l")!.status, "active");
+    const during = attemptRows("r6-fair-l")[0];
+    assert.ok(during.expiry_claim_owner, "Recovery-Lease bleibt während des Webhooks erhalten");
+    release.resolve();
+    const recovery = await recoveryPromise;
+    assert.equal(recovery.checkoutAttemptsClosed, 1);
+    assert.deepEqual(provider.expireCalls, ["cs_1"]);
+    const final = attemptRows("r6-fair-l")[0];
+    assert.equal(final.status, "expired");
+    assert.equal(final.expiry_claim_owner, null);
+    assert.equal(provider.effectiveSessions(), 0);
+    const sub = subscriptionRow("r6-fair-l")!;
+    assert.equal(sub.status, "active");
+    assert.equal(sub.provider_subscription_id, "sub_r6_fair_l");
+    assert.equal(outboxCount(), 0, "keine doppelte oder zusätzliche Mailwirkung");
+    console.log(
+      `MESSUNG r6-fair-l: ablaufaufrufe=${provider.expireCalls.length} abo=${sub.status} vorgang=${final.status} mails=${outboxCount()}`,
+    );
   });
 });
 

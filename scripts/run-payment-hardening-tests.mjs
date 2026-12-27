@@ -96,10 +96,19 @@ try {
   runCase(migrationBundle, checkoutMigrationDb, "checkout-upgrade");
   runCase(migrationBundle, checkoutMigrationDb, "checkout-rollback");
   runCase(migrationBundle, checkoutMigrationDb, "checkout-reopen");
+  // WP-01 R6: echtes R5-Schema mit offenen/unklaren/expiring Vorgängen -> R6,
+  // Mehrfachstart sowie R6 -> R5-Schema -> R6 und unterbrochene Migration.
+  const r5CheckoutDb = path.join(workDir, "r5-checkout-migration.db");
+  runCase(migrationBundle, r5CheckoutDb, "r5-checkout-upgrade");
+  runCase(migrationBundle, r5CheckoutDb, "r5-checkout-reopen");
+  const roundtripDb = path.join(workDir, "r6-roundtrip.db");
+  runCase(migrationBundle, roundtripDb, "r6-roundtrip-a");
+  runCase(migrationBundle, roundtripDb, "r6-roundtrip-b");
+  runCase(migrationBundle, path.join(workDir, "r6-interrupted.db"), "r6-interrupted");
 
   // Echter Mehrprozess-Erststart auf gemeinsamer synthetischer SQLite-Datei.
   const concurrentDb = path.join(workDir, "concurrent.db");
-  const child = (databasePath = concurrentDb, syncAt = null) =>
+  const child = (databasePath = concurrentDb, syncAt = null, caseName = "concurrent-start") =>
     new Promise((resolveChild) => {
       const proc = spawn(process.execPath, [migrationBundle], {
         cwd: repoRoot,
@@ -108,7 +117,7 @@ try {
           ...process.env,
           DATABASE_PATH: databasePath,
           NODE_ENV: "test",
-          WP01_MIGRATION_CASE: "concurrent-start",
+          WP01_MIGRATION_CASE: caseName,
           ...(syncAt ? { WP01_MIGRATION_SYNC_AT: String(syncAt) } : {}),
         },
       });
@@ -120,6 +129,22 @@ try {
     process.exitCode = 1;
   } else {
     console.log("  \u2713 Migration/Fallback: concurrent-start (2 Prozesse)");
+  }
+
+  // WP-01 R6: zwei Prozesse starten gleichzeitig auf einer vorhandenen
+  // R5-Datenbank und führen das additive Upgrade parallel aus.
+  const r5ParallelDb = path.join(workDir, "r5-parallel.db");
+  if (runCase(migrationBundle, r5ParallelDb, "r5-prepare")) {
+    const [r5A, r5B] = await Promise.all([
+      child(r5ParallelDb, null, "r5-concurrent-start"),
+      child(r5ParallelDb, null, "r5-concurrent-start"),
+    ]);
+    if (r5A !== 0 || r5B !== 0) {
+      console.error(`Paralleles R5->R6-Upgrade fehlgeschlagen: A=${r5A} B=${r5B}`);
+      process.exitCode = 1;
+    } else {
+      console.log("  \u2713 Migration/Fallback: r5-concurrent-start (2 Prozesse)");
+    }
   }
 
   // R4/R3-04: gezielt synchronisierte Startpaare auf frischen Datenbanken.

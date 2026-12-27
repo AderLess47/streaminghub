@@ -181,7 +181,18 @@ CREATE TABLE IF NOT EXISTS checkout_attempts (
   closed_at TEXT,
   close_reason TEXT,
   expiry_attempts INTEGER NOT NULL DEFAULT 0,
-  last_error TEXT
+  last_error TEXT,
+  -- WP-01 R6: Ergebnis der Anbietererstellung darf nicht durch HTTP-Fehler
+  -- als sicher gescheitert gelten. 1 = Anbieterzustand unbekannt (gleicher
+  -- Schlüssel und gleiche Parameter bis zur bestätigten Klärung).
+  provider_result_unknown INTEGER NOT NULL DEFAULT 0,
+  provider_attempts INTEGER NOT NULL DEFAULT 0,
+  -- Getrennte Lease für Ablauf-/Recovery-Anbieteraufrufe (überlappende Läufe).
+  expiry_claim_owner TEXT,
+  expiry_claim_expires_at TEXT,
+  -- Persistente Fälligkeit und begrenzter automatischer Wiederanlauf (R5-02).
+  next_attempt_at TEXT,
+  auto_retry_exhausted INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_checkout_attempt_active
   ON checkout_attempts(user_id) WHERE status IN ('creating', 'ready', 'expiring');

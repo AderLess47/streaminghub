@@ -283,8 +283,18 @@ async function fetchSubscription(subscriptionId: string) {
 /** Lease eines Anbieteraufrufs; nach Ablauf darf ein Retry denselben
  *  Vorgang mit demselben Idempotenzschlüssel fortsetzen. */
 const CHECKOUT_ATTEMPT_LEASE_MS = 15_000;
+/** Lease eines Ablauf-/Recovery-Anbieteraufrufs (Schutz vor Doppelarbeit). */
+export const CHECKOUT_EXPIRY_CLAIM_LEASE_MS = 60_000;
 /** Gültigkeitsdauer eines logischen Kaufversuchs. */
 export const CHECKOUT_ATTEMPT_TTL_MS = 30 * 60_000;
+/** Sicheres Zeitfenster für die Wiederverwendung eines Anbieterschlüssels.
+ *  Stripe hält Idempotenzschlüssel 24 Stunden; 23 Stunden lassen Sicherheits-
+ *  abstand und verhindern eine neue Erstellung über einen abgelaufenen Schlüssel. */
+export const CHECKOUT_PROVIDER_KEY_WINDOW_MS = 23 * 60 * 60_000;
+/** Begrenzter automatischer Wiederanlauf für Ablauf-/Recovery-Vorgänge. */
+export const MAX_CHECKOUT_EXPIRY_ATTEMPTS = 5;
+export const CHECKOUT_RECOVERY_BASE_DELAY_MS = 30_000;
+export const CHECKOUT_RECOVERY_MAX_DELAY_MS = 3_600_000;
 
 const CHECKOUT_ATTEMPT_ACTIVE_SQL = "('creating', 'ready', 'expiring')";
 
@@ -323,11 +333,40 @@ type CheckoutAttemptRow = {
   close_reason: string | null;
   expiry_attempts: number;
   last_error: string | null;
+  provider_result_unknown: number;
+  provider_attempts: number;
+  expiry_claim_owner: string | null;
+  expiry_claim_expires_at: string | null;
+  next_attempt_at: string | null;
+  auto_retry_exhausted: number;
 };
 
 type CheckoutProviderResult =
   | { ok: true; sessionId: string; url: string }
-  | { ok: false; ambiguous: boolean; message: string; error: string };
+  | {
+      ok: false;
+      outcome: "not_created" | "unknown";
+      message: string;
+      error: string;
+      status?: number;
+    };
+
+function isCheckoutAttemptActive(status: CheckoutAttemptStatus): boolean {
+  return status === "creating" || status === "ready" || status === "expiring";
+}
+
+/** Nur ein sicher bekanntes Zeitfenster erlaubt die Schlüssel-Wiederverwendung. */
+function checkoutKeyReuseAllowed(attempt: CheckoutAttemptRow, now: number): boolean {
+  const created = Date.parse(attempt.created_at);
+  return Number.isFinite(created) && now <= created + CHECKOUT_PROVIDER_KEY_WINDOW_MS;
+}
+
+function checkoutExpiryRetryDelayMs(attempts: number): number {
+  return Math.min(
+    CHECKOUT_RECOVERY_BASE_DELAY_MS * 2 ** Math.max(0, attempts - 1),
+    CHECKOUT_RECOVERY_MAX_DELAY_MS,
+  );
+}
 
 function getCheckoutAttempt(id: string) {
   return get<CheckoutAttemptRow>(`SELECT * FROM checkout_attempts WHERE id = ?`, id);
@@ -359,18 +398,82 @@ function checkoutAttemptFinalStatus(reason: string): "expired" | "aborted" | "su
   return "superseded";
 }
 
-function completeCheckoutAttemptExpiryTx(attemptId: string, reason: string, at: string) {
+function completeCheckoutAttemptExpiryTx(
+  attemptId: string,
+  reason: string,
+  at: string,
+  expiryClaimOwner?: string | null,
+) {
   run(
     `UPDATE checkout_attempts
      SET status = ?, closed_at = ?, close_reason = ?,
-         claim_owner = NULL, claim_expires_at = NULL, last_error = NULL, updated_at = ?
-     WHERE id = ? AND status = 'expiring'`,
+         claim_owner = NULL, claim_expires_at = NULL,
+         expiry_claim_owner = NULL, expiry_claim_expires_at = NULL,
+         next_attempt_at = NULL, auto_retry_exhausted = 0,
+         provider_result_unknown = 0, last_error = NULL, updated_at = ?
+     WHERE id = ? AND status = 'expiring'${expiryClaimOwner ? " AND expiry_claim_owner = ?" : ""}`,
     checkoutAttemptFinalStatus(reason),
     at,
     reason,
     at,
     attemptId,
+    ...(expiryClaimOwner ? [expiryClaimOwner] : []),
   );
+}
+
+/**
+ * Hält einen fehlgeschlagenen Ablauf-/Klärungsversuch sichtbar offen.
+ * Unbekannte Anbieterergebnisse bleiben `provider_result_unknown`; der nächste
+ * automatische Versuch wird persistent nach hinten gelegt und hart begrenzt.
+ */
+function recordCheckoutExpiryFailureTx(input: {
+  attemptId: string;
+  reason: string;
+  now: number;
+  nowText: string;
+  errorText: string;
+  expiryClaimOwner?: string | null;
+  unknown?: boolean;
+  closeReason?: string;
+}): boolean {
+  return transaction(() => {
+    const row = getCheckoutAttempt(input.attemptId);
+    if (!row || !isCheckoutAttemptActive(row.status)) return false;
+    if (
+      input.expiryClaimOwner &&
+      row.expiry_claim_owner &&
+      row.expiry_claim_owner !== input.expiryClaimOwner
+    ) {
+      return false;
+    }
+    const attempts = (row.expiry_attempts ?? 0) + 1;
+    const exhausted = attempts >= MAX_CHECKOUT_EXPIRY_ATTEMPTS;
+    const nextAttemptAt = exhausted
+      ? null
+      : new Date(input.now + checkoutExpiryRetryDelayMs(attempts)).toISOString();
+    const result = run(
+      `UPDATE checkout_attempts
+       SET status = 'expiring', close_reason = COALESCE(close_reason, ?),
+           expiry_attempts = ?, last_error = ?,
+           provider_result_unknown = CASE WHEN ? = 1 THEN 1 ELSE provider_result_unknown END,
+           next_attempt_at = ?, auto_retry_exhausted = ?,
+           claim_owner = NULL, claim_expires_at = NULL,
+           expiry_claim_owner = NULL, expiry_claim_expires_at = NULL, updated_at = ?
+       WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}${
+         input.expiryClaimOwner ? " AND (expiry_claim_owner IS NULL OR expiry_claim_owner = ?)" : ""
+       }`,
+      input.closeReason ?? input.reason,
+      attempts,
+      input.errorText.slice(0, 500),
+      input.unknown ? 1 : 0,
+      nextAttemptAt,
+      exhausted ? 1 : 0,
+      input.nowText,
+      input.attemptId,
+      ...(input.expiryClaimOwner ? [input.expiryClaimOwner] : []),
+    );
+    return Number(result.changes ?? 0) === 1;
+  });
 }
 
 /**
@@ -469,10 +572,54 @@ function checkoutSessionRequestBody(attempt: {
  * logischen Vorgangs. Ein Anbieter liefert je Schlüssel genau eine Sitzung;
  * Wiederholungen nach Antwortverlust oder Absturz erhalten dieselbe Sitzung.
  */
+type CheckoutErrorPayload = { type?: string; code?: string; message?: string };
+
+/**
+ * Entscheidet, ob ein Anbieterfehler die Nichterstellung fachlich beweist.
+ * 5xx, 429, 409, 408, 425, Idempotenzkonflikte, Lock-/Processing-Fehler sowie
+ * unlesbare oder unvollständige Antworten bleiben ausdrücklich unbekannt.
+ */
+function checkoutFailureOutcome(
+  status: number,
+  error: CheckoutErrorPayload | undefined,
+): "not_created" | "unknown" {
+  if (status === 408 || status === 409 || status === 425 || status === 429 || status >= 500) {
+    return "unknown";
+  }
+  if (status < 400) return "unknown";
+  const type = (error?.type ?? "").toLowerCase();
+  const code = (error?.code ?? "").toLowerCase();
+  const message = (error?.message ?? "").toLowerCase();
+  if (
+    type === "api_error" ||
+    type === "idempotency_error" ||
+    code === "idempotency_error" ||
+    code === "lock_timeout" ||
+    code === "rate_limit" ||
+    code === "processing_error" ||
+    code.includes("idempotenc") ||
+    message.includes("idempotenc") ||
+    message.includes("already in progress")
+  ) {
+    return "unknown";
+  }
+  if (status === 400) {
+    // Ohne verwertbare Fehlerklassifikation ist eine 400-Antwort nicht sicher.
+    if (!error || (typeof error.type !== "string" && typeof error.code !== "string")) {
+      return "unknown";
+    }
+    return "not_created";
+  }
+  if (status === 401 || status === 403 || status === 404 || status === 422) {
+    return "not_created";
+  }
+  return "unknown";
+}
+
 async function requestStripeCheckoutSession(attempt: CheckoutAttemptRow): Promise<CheckoutProviderResult> {
   const body = checkoutSessionRequestBody(attempt);
   let response: Response;
-  let payload: { id?: string; url?: string; error?: { message?: string } };
+  let payload: { id?: string; url?: string; error?: CheckoutErrorPayload };
   try {
     response = await stripeRequest("/v1/checkout/sessions", {
       method: "POST",
@@ -487,33 +634,43 @@ async function requestStripeCheckoutSession(attempt: CheckoutAttemptRow): Promis
     payload = (await response.json()) as {
       id?: string;
       url?: string;
-      error?: { message?: string };
+      error?: CheckoutErrorPayload;
     };
   } catch (error) {
     console.error("stripe checkout failed", error);
     return {
       ok: false,
-      ambiguous: true,
-      message: "Der Zahlungsdienstleister ist derzeit nicht erreichbar.",
+      outcome: "unknown",
+      message: "Der Status der Checkout-Sitzung ist ungeklärt. Bitte versuche es erneut.",
       error: error instanceof Error ? error.message : String(error),
     };
   }
   if (!response.ok) {
-    console.error("stripe checkout error", response.status, payload.error?.message);
+    const outcome = checkoutFailureOutcome(response.status, payload?.error);
+    console.error("stripe checkout error", response.status, payload?.error?.message);
+    const detail = [
+      payload?.error?.code,
+      payload?.error?.message,
+    ].filter(Boolean).join(": ") || `HTTP ${response.status}`;
     return {
       ok: false,
-      ambiguous: false,
-      message: "Der Zahlungsdienstleister hat die Sitzung nicht erstellt. Bitte später erneut versuchen.",
-      error: payload.error?.message ?? `HTTP ${response.status}`,
+      outcome,
+      message:
+        outcome === "unknown"
+          ? "Der Status der Checkout-Sitzung ist ungeklärt. Eine neue Sitzung wird erst nach Klärung erstellt."
+          : "Der Zahlungsdienstleister hat die Sitzung nicht erstellt. Bitte später erneut versuchen.",
+      error: detail,
+      status: response.status,
     };
   }
-  if (!payload.url || !payload.id) {
+  if (!payload?.url || !payload?.id) {
     console.error("stripe checkout error", response.status, "Sitzung ohne ID oder URL");
     return {
       ok: false,
-      ambiguous: true,
-      message: "Der Zahlungsdienstleister hat die Sitzung nicht erstellt. Bitte später erneut versuchen.",
+      outcome: "unknown",
+      message: "Der Status der Checkout-Sitzung ist ungeklärt. Bitte versuche es erneut.",
       error: "missing_session_fields",
+      status: response.status,
     };
   }
   return { ok: true, sessionId: payload.id, url: payload.url };
@@ -535,7 +692,15 @@ async function expireStripeCheckoutSession(sessionId: string): Promise<boolean> 
       } catch {
         // Antwortkörper nicht lesbar; Status bleibt maßgeblich.
       }
-      if (detail.includes("already expired") || detail.includes("session is expired")) return true;
+      if (
+        detail.includes("already expired") ||
+        detail.includes("session is expired") ||
+        detail.includes("already complete") ||
+        detail.includes("already been completed") ||
+        detail.includes("session is complete")
+      ) {
+        return true;
+      }
       console.error("stripe checkout expire error", response.status);
       return false;
     }
@@ -548,80 +713,149 @@ async function expireStripeCheckoutSession(sessionId: string): Promise<boolean> 
 
 /**
  * Beendet einen offenen Vorgang beim Anbieter. Ohne gespeicherte Sitzungs-ID
- * wird die Sitzung über denselben Idempotenzschlüssel abgerufen (oder ersatzweise
- * erzeugt) und danach beendet, damit ein Absturz nach Anbietererfolg keine
- * nutzbare Sitzung hinterlässt. Schlägt die Bestätigung fehl, bleibt der
- * Vorgang `expiring` und blockiert neue Sitzungen bis zur Bestätigung.
+ * wird die Sitzung über denselben Idempotenzschlüssel und dieselben ursprünglichen
+ * Parameter abgerufen (oder bei sicherer Wiederverwendung erzeugt) und danach
+ * beendet. Ein unbekanntes Ergebnis bleibt über alle Fehlversuche und Neustarts
+ * hinweg bestehen; erst bestätigte Nichterstellung oder bestätigter Ablauf gibt
+ * den Vorgang frei. Nach Ablauf des sicheren Schlüsselzeitfensters wird der
+ * Vorgang sichtbar dauerhaft ungeklärt und nicht mehr automatisch fortgesetzt.
  */
 async function performAttemptExpiry(
   attempt: CheckoutAttemptRow,
   reason: string,
   now: number,
-): Promise<{ ok: boolean }> {
+  options: {
+    creationClaimOwner?: string;
+    hooks?: { afterExpiryClaim?: (attemptId: string) => void | Promise<void> };
+  } = {},
+): Promise<{ ok: boolean; busy?: boolean }> {
   const nowText = new Date(now).toISOString();
-  let sessionId = attempt.provider_session_id;
-  if (!sessionId) {
-    const retrieved = await requestStripeCheckoutSession(attempt);
-    if (!retrieved.ok) {
-      if (retrieved.ambiguous) {
-        run(
-          `UPDATE checkout_attempts
-           SET status = 'expiring', close_reason = COALESCE(close_reason, ?),
-               claim_owner = NULL, claim_expires_at = NULL,
-               expiry_attempts = expiry_attempts + 1, last_error = ?, updated_at = ?
-           WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
-          reason,
-          retrieved.error.slice(0, 500),
-          nowText,
-          attempt.id,
-        );
-        return { ok: false };
-      }
+  const expiryOwner = randomUUID();
+  type ClaimAction =
+    | { kind: "done" }
+    | { kind: "busy" }
+    | { kind: "unresolved" }
+    | { kind: "claimed"; row: CheckoutAttemptRow };
+  const claim = transaction((): ClaimAction => {
+    const row = getCheckoutAttempt(attempt.id);
+    if (!row || !isCheckoutAttemptActive(row.status)) return { kind: "done" };
+    if (
+      row.status === "creating" &&
+      row.claim_owner !== null &&
+      row.claim_owner !== options.creationClaimOwner &&
+      row.claim_expires_at !== null &&
+      Date.parse(row.claim_expires_at) > now
+    ) {
+      return { kind: "busy" };
+    }
+    if (
+      row.expiry_claim_owner !== null &&
+      row.expiry_claim_owner !== expiryOwner &&
+      row.expiry_claim_expires_at !== null &&
+      Date.parse(row.expiry_claim_expires_at) > now
+    ) {
+      return { kind: "busy" };
+    }
+    // Ein früherer Anbieteraufruf kann trotz HTTP-Fehler eine Sitzung erzeugt
+    // haben. Nach Ablauf des sicheren Schlüsselfensters darf weder eine neue
+    // Sitzung über diesen Schlüssel entstehen noch der Vorgang still freigegeben
+    // werden: sichtbar dauerhaft ungeklärt, manuell abzustimmen.
+    if (
+      !row.provider_session_id &&
+      (row.provider_attempts ?? 0) > 0 &&
+      !checkoutKeyReuseAllowed(row, now)
+    ) {
       run(
         `UPDATE checkout_attempts
-         SET status = ?, closed_at = ?, close_reason = ?, claim_owner = NULL,
-             claim_expires_at = NULL, last_error = ?, updated_at = ?
+         SET status = 'expiring', close_reason = 'provider_unresolved',
+             provider_result_unknown = 1, auto_retry_exhausted = 1,
+             next_attempt_at = NULL, last_error = 'idempotency_key_window_exceeded',
+             claim_owner = NULL, claim_expires_at = NULL,
+             expiry_claim_owner = NULL, expiry_claim_expires_at = NULL, updated_at = ?
          WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
-        checkoutAttemptFinalStatus(reason),
         nowText,
-        reason,
-        retrieved.error.slice(0, 500),
-        nowText,
-        attempt.id,
+        row.id,
       );
+      return { kind: "unresolved" };
+    }
+    const claimed = run(
+      `UPDATE checkout_attempts
+       SET status = 'expiring', close_reason = COALESCE(close_reason, ?),
+           provider_result_unknown = CASE WHEN provider_session_id IS NOT NULL THEN 0 ELSE provider_result_unknown END,
+           claim_owner = NULL, claim_expires_at = NULL,
+           expiry_claim_owner = ?, expiry_claim_expires_at = ?, updated_at = ?
+       WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+      reason,
+      expiryOwner,
+      new Date(now + CHECKOUT_EXPIRY_CLAIM_LEASE_MS).toISOString(),
+      nowText,
+      row.id,
+    );
+    if (Number(claimed.changes ?? 0) !== 1) return { kind: "busy" };
+    return { kind: "claimed", row: getCheckoutAttempt(row.id)! };
+  });
+
+  if (claim.kind === "done") return { ok: true };
+  if (claim.kind === "busy") return { ok: false, busy: true };
+  if (claim.kind === "unresolved") return { ok: false };
+  await options.hooks?.afterExpiryClaim?.(claim.row.id);
+
+  let row = claim.row;
+  let sessionId = row.provider_session_id;
+  if (!sessionId) {
+    // Noch nie an den Anbieter gesendet: Nichterstellung steht fest.
+    if ((row.provider_attempts ?? 0) === 0) {
+      transaction(() => completeCheckoutAttemptExpiryTx(row.id, reason, nowText, expiryOwner));
+      return { ok: true };
+    }
+    const retrieved = await requestStripeCheckoutSession(row);
+    if (!retrieved.ok) {
+      const stillUnknown = row.provider_result_unknown === 1 || retrieved.outcome === "unknown";
+      if (stillUnknown) {
+        recordCheckoutExpiryFailureTx({
+          attemptId: row.id,
+          reason,
+          now,
+          nowText,
+          errorText: retrieved.error,
+          expiryClaimOwner: expiryOwner,
+          unknown: true,
+        });
+        return { ok: false };
+      }
+      // Bestätigte Nichterstellung ohne früheres unbekanntes Ergebnis.
+      transaction(() => completeCheckoutAttemptExpiryTx(row.id, reason, nowText, expiryOwner));
       return { ok: true };
     }
     sessionId = retrieved.sessionId;
+    const saved = run(
+      `UPDATE checkout_attempts
+       SET provider_session_id = ?, provider_result_unknown = 0,
+           last_error = NULL, updated_at = ?
+       WHERE id = ? AND status = 'expiring' AND expiry_claim_owner = ?`,
+      sessionId,
+      nowText,
+      row.id,
+      expiryOwner,
+    );
+    if (Number(saved.changes ?? 0) !== 1) return { ok: false, busy: true };
+    row = getCheckoutAttempt(row.id) ?? row;
   }
 
-  // Vor dem Anbieteraufruf exklusiv als `expiring` markieren: kein paralleler
-  // Aufruf kann dieselbe Sitzung noch als gültig binden oder erneut ausgeben.
-  run(
-    `UPDATE checkout_attempts
-     SET status = 'expiring', provider_session_id = COALESCE(provider_session_id, ?),
-         close_reason = COALESCE(close_reason, ?),
-         claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
-     WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
-    sessionId,
-    reason,
-    nowText,
-    attempt.id,
-  );
   const expired = await expireStripeCheckoutSession(sessionId);
   if (expired) {
-    transaction(() => completeCheckoutAttemptExpiryTx(attempt.id, reason, nowText));
+    transaction(() => completeCheckoutAttemptExpiryTx(row.id, reason, nowText, expiryOwner));
     return { ok: true };
   }
-  run(
-    `UPDATE checkout_attempts
-     SET status = 'expiring', close_reason = COALESCE(close_reason, ?),
-         expiry_attempts = expiry_attempts + 1, last_error = 'expire_failed',
-         claim_owner = NULL, claim_expires_at = NULL, updated_at = ?
-     WHERE id = ? AND status IN ${CHECKOUT_ATTEMPT_ACTIVE_SQL}`,
+  recordCheckoutExpiryFailureTx({
+    attemptId: row.id,
     reason,
+    now,
     nowText,
-    attempt.id,
-  );
+    errorText: "expire_failed",
+    expiryClaimOwner: expiryOwner,
+    unknown: false,
+  });
   return { ok: false };
 }
 
@@ -718,6 +952,14 @@ export async function createWebCheckout(params: {
         }
         const expired = Date.parse(active.expires_at) <= now;
         if (expired) return { kind: "expire", attempt: active, reason: "ttl_elapsed" };
+        if (
+          active.status === "creating" &&
+          (active.provider_attempts ?? 0) > 0 &&
+          !active.provider_session_id &&
+          !checkoutKeyReuseAllowed(active, now)
+        ) {
+          return { kind: "expire", attempt: active, reason: "provider_unresolved" };
+        }
         const consentShapeMatches =
           (active.consent_accepted_at === null) === (consentAcceptedAt === null) &&
           (active.consent_version ?? null) === consentVersion;
@@ -876,7 +1118,9 @@ export async function createWebCheckout(params: {
       const reclaimedChanged =
         (reclaimedSub.state_version ?? 0) !== attempt.subscription_state_version;
       if (reclaimedActive || reclaimedChanged) {
-        const cleanup = await performAttemptExpiry(attempt, "subscription_changed", now);
+        const cleanup = await performAttemptExpiry(attempt, "subscription_changed", now, {
+          creationClaimOwner: owner,
+        });
         if (!cleanup.ok) {
           return {
             ok: false,
@@ -896,14 +1140,33 @@ export async function createWebCheckout(params: {
       }
     }
 
+    const markedProviderCall = run(
+      `UPDATE checkout_attempts
+       SET provider_attempts = provider_attempts + 1, updated_at = ?
+       WHERE id = ? AND status = 'creating' AND claim_owner = ?`,
+      nowText,
+      attempt.id,
+      owner,
+    );
+    if (Number(markedProviderCall.changes ?? 0) !== 1) {
+      return {
+        ok: false,
+        code: "in_progress",
+        message: "Ein Checkout wird bereits erstellt. Bitte lade die Seite neu.",
+        ...checkoutAttemptMeta(attempt),
+      };
+    }
     const provider = await requestStripeCheckoutSession(attempt);
     if (!provider.ok) {
-      if (provider.ambiguous) {
-        // Antwortverlust/Timeout: Vorgang bleibt mit stabilem Schlüssel offen,
-        // damit ein Retry dieselbe Sitzung abruft statt eine zweite zu erzeugen.
+      // Ein einmal unbekanntes Anbieterergebnis darf durch einen späteren
+      // Fehlschlag (auch 4xx) nicht als Nichterstellung gelten. Schlüssel und
+      // Originalparameter bleiben gebunden; der Vorgang bleibt aktiv blockierend.
+      const outcomeUnknown = provider.outcome === "unknown" || attempt.provider_result_unknown === 1;
+      if (outcomeUnknown) {
         run(
           `UPDATE checkout_attempts
-           SET claim_owner = NULL, claim_expires_at = NULL, last_error = ?, updated_at = ?
+           SET provider_result_unknown = 1,
+               claim_owner = NULL, claim_expires_at = NULL, last_error = ?, updated_at = ?
            WHERE id = ? AND status = 'creating' AND claim_owner = ?`,
           provider.error.slice(0, 500),
           nowText,
@@ -913,10 +1176,14 @@ export async function createWebCheckout(params: {
         return {
           ok: false,
           code: "provider_error",
-          message: provider.message,
+          message:
+            provider.outcome === "unknown"
+              ? provider.message
+              : "Der Status der Checkout-Sitzung ist ungeklärt. Eine neue Sitzung wird erst nach Klärung erstellt.",
           ...checkoutAttemptMeta(attempt),
         };
       }
+      // Nur fachlich eindeutig bestätigte Nichterstellung gibt den Vorgang frei.
       run(
         `UPDATE checkout_attempts
          SET status = 'failed', closed_at = ?, close_reason = 'provider_error',
@@ -1072,7 +1339,8 @@ export async function createWebCheckout(params: {
            SET status = 'ready', provider_session_id = ?, provider_session_url = ?,
                claim_owner = NULL, claim_expires_at = NULL,
                subscription_state_version = subscription_state_version + 1,
-               updated_at = ?, last_error = NULL
+               provider_result_unknown = 0, next_attempt_at = NULL,
+               auto_retry_exhausted = 0, updated_at = ?, last_error = NULL
            WHERE id = ? AND status = 'creating' AND claim_owner = ?`,
           sessionId,
           sessionUrl,
@@ -1097,17 +1365,9 @@ export async function createWebCheckout(params: {
         nowText,
         attempt.id,
       );
-      const expired = await expireStripeCheckoutSession(sessionId);
-      if (expired) {
-        transaction(() => completeCheckoutAttemptExpiryTx(attempt.id, "local_state_error", nowText));
-      } else {
-        run(
-          `UPDATE checkout_attempts
-           SET expiry_attempts = expiry_attempts + 1, last_error = 'expire_failed', updated_at = ?
-           WHERE id = ? AND status = 'expiring'`,
-          nowText,
-          attempt.id,
-        );
+      const afterError = getCheckoutAttempt(attempt.id);
+      if (afterError && isCheckoutAttemptActive(afterError.status)) {
+        await performAttemptExpiry(afterError, "local_state_error", now);
       }
       return {
         ok: false,
@@ -1139,21 +1399,13 @@ export async function createWebCheckout(params: {
     // Lokaler Zustand wurde zwischenzeitlich geändert oder die Sitzung ist
     // nicht mehr gültig. Aktuellen Fachzustand bewahren, nur die eigene nicht
     // übernommene Sitzung beenden, niemals eine URL liefern.
-    const expired = await expireStripeCheckoutSession(sessionId);
     if (final.transitioned) {
-      if (expired) {
-        transaction(() => completeCheckoutAttemptExpiryTx(attempt.id, final.reason, nowText));
-      } else {
-        run(
-          `UPDATE checkout_attempts
-           SET status = 'expiring', close_reason = COALESCE(close_reason, ?),
-               expiry_attempts = expiry_attempts + 1, last_error = 'expire_failed', updated_at = ?
-           WHERE id = ? AND status = 'expiring'`,
-          final.reason,
-          nowText,
-          attempt.id,
-        );
+      const afterFinal = getCheckoutAttempt(attempt.id);
+      if (afterFinal && isCheckoutAttemptActive(afterFinal.status)) {
+        await performAttemptExpiry(afterFinal, final.reason, now);
       }
+    } else {
+      await expireStripeCheckoutSession(sessionId);
     }
     return {
       ok: false,
@@ -2683,6 +2935,7 @@ export type PaymentRecoverySummary = {
   openMailsRemaining: number;
   checkoutAttemptsClosed: number;
   checkoutAttemptsExpiryFailed: number;
+  checkoutAttemptsUnresolved: number;
   openCheckoutAttempts: number;
 };
 
@@ -2703,6 +2956,8 @@ export async function runPaymentRecovery(options: {
   now?: number;
   ownerPrefix?: string;
   batchLimit?: number;
+  /** Nur für Tests: simulierter Prozessabbruch nach belegtem Recovery-Claim. */
+  hooks?: { afterCheckoutExpiryClaim?: (attemptId: string) => void | Promise<void> };
 } = {}): Promise<PaymentRecoverySummary> {
   const now = options.now ?? Date.now();
   const nowText = new Date(now).toISOString();
@@ -2724,6 +2979,7 @@ export async function runPaymentRecovery(options: {
     openMailsRemaining: 0,
     checkoutAttemptsClosed: 0,
     checkoutAttemptsExpiryFailed: 0,
+    checkoutAttemptsUnresolved: 0,
     openCheckoutAttempts: 0,
   };
 
@@ -2794,9 +3050,11 @@ export async function runPaymentRecovery(options: {
     }
   });
 
-  // WP-01 R5: Abgelaufene oder vorgemerkte Checkout-Vorgänge über den Anbieter
-  // beenden. Schlägt die Bestätigung fehl, bleibt der Vorgang sichtbar
-  // `expiring` und blockiert neue Sitzungen bis zur Bestätigung.
+  // WP-01 R6: Abgelaufene oder vorgemerkte Checkout-Vorgänge über den Anbieter
+  // beenden. Jeder Vorgang hat eine getrennte Expiry-Lease, persistente
+  // Fälligkeit und begrenzten Backoff. Die Auswahl ist fair nach Fälligkeit
+  // und Alter geordnet; ein dauerhaft fehlerhaftes Konto verdrängt keine
+  // anderen fälligen Konten. Unbekannte Ergebnisse bleiben sichtbar blockierend.
   transaction(() => {
     run(
       `UPDATE checkout_attempts
@@ -2807,15 +3065,37 @@ export async function runPaymentRecovery(options: {
       nowText,
     );
   });
-  const checkoutExpiries = all<CheckoutAttemptRow>(
-    `SELECT * FROM checkout_attempts WHERE status = 'expiring'
-     ORDER BY created_at ASC, id ASC LIMIT ?`,
-    batchLimit,
-  );
-  for (const attempt of checkoutExpiries) {
-    const result = await performAttemptExpiry(attempt, attempt.close_reason ?? "ttl_elapsed", now);
+  const seenCheckoutAttemptIds: string[] = [];
+  for (let i = 0; i < batchLimit; i++) {
+    const exclusion = seenCheckoutAttemptIds.length
+      ? ` AND id NOT IN (${seenCheckoutAttemptIds.map(() => "?").join(",")})`
+      : "";
+    const attempt = get<CheckoutAttemptRow>(
+      `SELECT * FROM checkout_attempts
+       WHERE status = 'expiring'
+         AND auto_retry_exhausted = 0
+         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+         AND (expiry_claim_owner IS NULL OR expiry_claim_expires_at IS NULL OR expiry_claim_expires_at <= ?)${exclusion}
+       ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC, id ASC
+       LIMIT 1`,
+      nowText,
+      nowText,
+      ...seenCheckoutAttemptIds,
+    );
+    if (!attempt) break;
+    seenCheckoutAttemptIds.push(attempt.id);
+    const result = await performAttemptExpiry(
+      attempt,
+      attempt.close_reason ?? "ttl_elapsed",
+      now,
+      {
+        hooks: options.hooks?.afterCheckoutExpiryClaim
+          ? { afterExpiryClaim: options.hooks.afterCheckoutExpiryClaim }
+          : undefined,
+      },
+    );
     if (result.ok) summary.checkoutAttemptsClosed++;
-    else summary.checkoutAttemptsExpiryFailed++;
+    else if (!result.busy) summary.checkoutAttemptsExpiryFailed++;
   }
 
   // Pro Lauf wird jede Ereignis-ID höchstens einmal ausgewählt. Fällige
@@ -2936,6 +3216,16 @@ export async function runPaymentRecovery(options: {
     get<{ count: number }>(
       `SELECT COUNT(*) AS count FROM checkout_attempts
        WHERE status IN ('creating', 'ready', 'expiring')`,
+    )?.count ?? 0,
+  );
+  summary.checkoutAttemptsUnresolved = Number(
+    get<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM checkout_attempts
+       WHERE status IN ('creating', 'ready', 'expiring')
+         AND (provider_result_unknown = 1
+              OR auto_retry_exhausted = 1
+              OR expiry_attempts > 0
+              OR close_reason = 'provider_unresolved')`,
     )?.count ?? 0,
   );
   return summary;

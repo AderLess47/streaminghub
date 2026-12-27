@@ -712,3 +712,21 @@ Automatische Versuche sind begrenzt (`processing_attempts` max. 5,
 `outbox_emails.attempts` max. 6); danach bleibt der Zustand sichtbar
 `ambiguous`/`failed`. Keine unbegrenzte Wiederholung, keine doppelte
 Fachwirkung durch Claims und atomare Transaktionen.
+
+**Offene Checkout-Vorgänge (WP-01 R6):** Ein unklares Anbieterergebnis
+(5xx, 408/409/425/429, Idempotenzkonflikt, Timeout, Verbindungsabbruch oder
+unvollständige Antwort) bleibt am Vorgang gespeichert; derselbe
+Idempotenzschlüssel und dieselben Originalparameter werden bis zur
+Bestätigung von Nichterstellung oder Ablauf weiterverwendet. Die Recovery
+wählt fällige Vorgänge fair nach Fälligkeit und Alter, schützt sich mit
+einer getrennten Expiry-Lease (60 s) gegen überlappende Läufe und begrenzt
+den automatischen Wiederanlauf auf 5 Versuche mit Backoff (30 s bis max.
+1 h). Erschöpfte oder nach Ablauf des 23-Stunden-Schlüsselfensters nicht
+klärbare Vorgänge bleiben als `expiring` sichtbar (`auto_retry_exhausted=1`,
+`close_reason='provider_unresolved'`) und blockieren neue Sitzungen, statt
+still freigegeben zu werden; die Recovery-Ausgabe meldet sie in
+`checkoutAttemptsUnresolved`. Beim Upgrade von R5 werden offene Vorgänge
+ohne Sitzungs-ID konservativ als versucht und unbekannt markiert. Bereits in
+R5 als `failed`/`provider_error` abgeschlossene Zeilen werden nicht
+automatisch reaktiviert; ihr Anbieterzustand ist bei Bedarf extern
+abzustimmen (siehe WP-01 R6 Übergabe).

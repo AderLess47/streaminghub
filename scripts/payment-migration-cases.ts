@@ -109,6 +109,124 @@ function createOldRows(rows: LegacyRow[]) {
   db.close();
 }
 
+const R5_CHECKOUT_COLUMNS = [
+  "provider_result_unknown",
+  "provider_attempts",
+  "expiry_claim_owner",
+  "expiry_claim_expires_at",
+  "next_attempt_at",
+  "auto_retry_exhausted",
+];
+
+/** Legt den echten R5-Schemastand (ohne R6-Spalten) mit synthetischen
+ *  offenen Vorgängen an, damit der additive Upgrade-Pfad R5 -> R6 geprüft wird. */
+function createR5CheckoutSchema() {
+  const db = new DatabaseSync(databasePath);
+  db.exec(`
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      display_name TEXT NOT NULL DEFAULT '',
+      locale TEXT NOT NULL DEFAULT 'de',
+      role TEXT NOT NULL DEFAULT 'customer',
+      email_verified INTEGER NOT NULL DEFAULT 0,
+      marketing_opt_in INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      last_login_at TEXT,
+      disabled_at TEXT,
+      credential_version INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE checkout_attempts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider TEXT NOT NULL DEFAULT 'stripe',
+      interval TEXT NOT NULL,
+      price_id TEXT NOT NULL,
+      coupon_id TEXT,
+      email TEXT NOT NULL,
+      locale TEXT NOT NULL,
+      consent_accepted_at TEXT,
+      consent_version TEXT,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'creating',
+      provider_session_id TEXT UNIQUE,
+      provider_session_url TEXT,
+      claim_owner TEXT,
+      claim_expires_at TEXT,
+      subscription_state_version INTEGER NOT NULL,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      closed_at TEXT,
+      close_reason TEXT,
+      expiry_attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT
+    );
+    CREATE UNIQUE INDEX idx_checkout_attempt_active
+      ON checkout_attempts(user_id) WHERE status IN ('creating', 'ready', 'expiring');
+    CREATE INDEX idx_checkout_attempt_status ON checkout_attempts(status, expires_at);
+    CREATE INDEX idx_checkout_attempt_session ON checkout_attempts(provider_session_id);
+  `);
+  const now = Date.now();
+  const insertUser = db.prepare(
+    `INSERT INTO users (id, email, password_hash, display_name, locale, created_at, updated_at)
+     VALUES (?, ?, 'x', 'R5-Testkonto', 'de', ?, ?)`,
+  );
+  const insertAttempt = db.prepare(
+    `INSERT INTO checkout_attempts
+       (id, user_id, provider, interval, price_id, coupon_id, email, locale,
+        consent_accepted_at, consent_version, idempotency_key, status,
+        provider_session_id, provider_session_url, claim_owner, claim_expires_at,
+        subscription_state_version, expires_at, created_at, updated_at, closed_at,
+        close_reason, expiry_attempts, last_error)
+     VALUES (?, ?, 'stripe', 'month', 'price_month_migration_r5', NULL, ?, 'de',
+             '2026-07-01T00:00:00.000Z', '2026-01', ?, ?, ?, ?, NULL, NULL,
+             0, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const rows: Array<{
+    id: string;
+    userId: string;
+    status: string;
+    sessionId: string | null;
+    expiresAt: number;
+    createdAt: number;
+    closedAt?: number;
+    closeReason?: string | null;
+    expiryAttempts?: number;
+    lastError?: string | null;
+  }> = [
+    { id: "att-r5-creating-silent", userId: "r5-creating-user", status: "creating", sessionId: null, expiresAt: now + 3_600_000, createdAt: now - 600_000 },
+    { id: "att-r5-creating-503", userId: "r5-http-user", status: "creating", sessionId: null, expiresAt: now + 3_600_000, createdAt: now - 7_200_000, lastError: "HTTP 503 simulated" },
+    { id: "att-r5-expiring-failed", userId: "r5-expiring-user", status: "expiring", sessionId: "cs_r5_expiring", expiresAt: now - 3_600_000, createdAt: now - 7_200_000, closeReason: "ttl_elapsed", expiryAttempts: 2, lastError: "expire_failed" },
+    { id: "att-r5-expiring-unknown", userId: "r5-unknown-user", status: "expiring", sessionId: null, expiresAt: now - 3_600_000, createdAt: now - 10_800_000, closeReason: "ttl_elapsed", expiryAttempts: 1, lastError: "timeout" },
+    { id: "att-r5-failed-http", userId: "r5-failed-user", status: "failed", sessionId: null, expiresAt: now - 3_600_000, createdAt: now - 14_400_000, closedAt: now - 3_500_000, closeReason: "provider_error", lastError: "HTTP 503 historical" },
+    { id: "att-r5-ready", userId: "r5-ready-user", status: "ready", sessionId: "cs_r5_ready", expiresAt: now + 3_600_000, createdAt: now - 300_000 },
+  ];
+  for (const row of rows) {
+    const email = `${row.userId}@example.test`;
+    insertUser.run(row.userId, email, new Date(row.createdAt).toISOString(), new Date(row.createdAt).toISOString());
+    insertAttempt.run(
+      row.id,
+      row.userId,
+      email,
+      `checkout-attempt-${row.id}`,
+      row.status,
+      row.sessionId,
+      row.sessionId ? `https://checkout.test/${row.sessionId}` : null,
+      new Date(row.expiresAt).toISOString(),
+      new Date(row.createdAt).toISOString(),
+      new Date(row.createdAt).toISOString(),
+      row.closedAt ? new Date(row.closedAt).toISOString() : null,
+      row.closeReason ?? null,
+      row.expiryAttempts ?? 0,
+      row.lastError ?? null,
+    );
+  }
+  db.close();
+}
+
 function createR1Schema() {
   const db = new DatabaseSync(databasePath);
   db.exec(`
@@ -146,6 +264,18 @@ function prepare() {
   if (mode === "old-schema" || mode === "rollback" || mode === "checkout-upgrade") createOldSchema();
   if (mode === "partial-schema") createPartialSchema();
   if (mode === "r1-migration") createR1Schema();
+  if (mode === "r5-checkout-upgrade" || mode === "r5-prepare") createR5CheckoutSchema();
+  if (mode === "r6-interrupted") {
+    createR5CheckoutSchema();
+    const db = new DatabaseSync(databasePath);
+    // Eine unterbrochene R6-Migration hat nur einen Teil der additiven Spalten
+    // angelegt; der nächste Start muss die fehlenden Spalten/Index nachziehen.
+    db.exec(`
+      ALTER TABLE checkout_attempts ADD COLUMN provider_result_unknown INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE checkout_attempts ADD COLUMN provider_attempts INTEGER NOT NULL DEFAULT 0;
+    `);
+    db.close();
+  }
   if (mode === "old-code-success") {
     createOldRows([
       {
@@ -200,6 +330,11 @@ function prepare() {
 }
 
 prepare();
+
+if (mode === "r5-prepare") {
+  console.log("  \u2713 Migration/Fallback: r5-prepare");
+  process.exit(0);
+}
 
 const { all, get, nowIso, run } = await import("@/lib/db");
 const { applyStripeEvent } = await import("@/lib/payments");
@@ -680,6 +815,7 @@ if (mode === "old-schema") {
     "close_reason",
     "expiry_attempts",
     "last_error",
+    ...R5_CHECKOUT_COLUMNS,
   ]) {
     assert.ok(cols.includes(name), `Spalte checkout_attempts.${name} muss existieren`);
   }
@@ -688,6 +824,7 @@ if (mode === "old-schema") {
     "idx_checkout_attempt_active",
     "idx_checkout_attempt_status",
     "idx_checkout_attempt_session",
+    "idx_checkout_attempt_recovery",
   ]) {
     assert.ok(indexes.includes(name), `Index ${name} muss existieren`);
   }
@@ -893,12 +1030,260 @@ if (mode === "old-schema") {
     globalThis.fetch = originalFetch;
   }
   integrity();
+} else if (mode === "r5-checkout-upgrade") {
+  // Upgrade von echtem R5-Schema mit offenen Vorgängen auf R6.
+  const cols = all<{ name: string }>(`PRAGMA table_info(checkout_attempts)`).map((r) => r.name);
+  for (const name of R5_CHECKOUT_COLUMNS) {
+    assert.ok(cols.includes(name), `R5->R6: Spalte checkout_attempts.${name} muss existieren`);
+  }
+  const indexes = all<{ name: string }>(`PRAGMA index_list(checkout_attempts)`).map((r) => r.name);
+  assert.ok(indexes.includes("idx_checkout_attempt_recovery"), "Recovery-Index muss existieren");
+  assert.equal(markerCount(), 1);
+  assert.equal(markerV2Count(), 1);
+
+  const silent = get<{ status: string; provider_result_unknown: number; provider_attempts: number }>(
+    `SELECT status, provider_result_unknown, provider_attempts FROM checkout_attempts WHERE id = 'att-r5-creating-silent'`,
+  )!;
+  assert.equal(silent.status, "creating");
+  assert.equal(silent.provider_result_unknown, 1, "offener R5-Vorgang ohne Sitzung wird als unbekannt markiert");
+  assert.equal(silent.provider_attempts, 1, "offener R5-Vorgang gilt als versucht");
+  const http503 = get<{ provider_result_unknown: number; provider_attempts: number; last_error: string | null }>(
+    `SELECT provider_result_unknown, provider_attempts, last_error FROM checkout_attempts WHERE id = 'att-r5-creating-503'`,
+  )!;
+  assert.equal(http503.provider_result_unknown, 1);
+  assert.equal(http503.provider_attempts, 1);
+  assert.equal(http503.last_error, "HTTP 503 simulated");
+  const expiringFailed = get<{ status: string; expiry_attempts: number; last_error: string | null; provider_session_id: string | null; next_attempt_at: string | null }>(
+    `SELECT status, expiry_attempts, last_error, provider_session_id, next_attempt_at FROM checkout_attempts WHERE id = 'att-r5-expiring-failed'`,
+  )!;
+  assert.equal(expiringFailed.status, "expiring");
+  assert.equal(expiringFailed.expiry_attempts, 2, "R5-Fehlversuche bleiben erhalten");
+  assert.equal(expiringFailed.last_error, "expire_failed");
+  assert.equal(expiringFailed.provider_session_id, "cs_r5_expiring");
+  assert.equal(expiringFailed.next_attempt_at, null, "R5-Fälligkeit gilt als sofort fällig");
+  const expiringUnknown = get<{ provider_result_unknown: number; provider_attempts: number; expiry_attempts: number }>(
+    `SELECT provider_result_unknown, provider_attempts, expiry_attempts FROM checkout_attempts WHERE id = 'att-r5-expiring-unknown'`,
+  )!;
+  assert.equal(expiringUnknown.provider_result_unknown, 1);
+  assert.equal(expiringUnknown.provider_attempts, 1);
+  assert.equal(expiringUnknown.expiry_attempts, 1);
+  const failedHistorical = get<{ status: string; close_reason: string | null; provider_result_unknown: number; provider_attempts: number }>(
+    `SELECT status, close_reason, provider_result_unknown, provider_attempts FROM checkout_attempts WHERE id = 'att-r5-failed-http'`,
+  )!;
+  assert.equal(failedHistorical.status, "failed");
+  assert.equal(failedHistorical.close_reason, "provider_error");
+  assert.equal(failedHistorical.provider_result_unknown, 0, "historische R5-failed-Zeilen werden nicht automatisch reaktiviert");
+  const ready = get<{ status: string; provider_session_id: string | null; provider_result_unknown: number }>(
+    `SELECT status, provider_session_id, provider_result_unknown FROM checkout_attempts WHERE id = 'att-r5-ready'`,
+  )!;
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.provider_session_id, "cs_r5_ready");
+  assert.equal(ready.provider_result_unknown, 0);
+  integrity();
+
+  // Bestehende R5-expiring-Vorgänge werden über denselben Schlüssel geklärt
+  // und beendet; der bekannte Vorgang nutzt seine gespeicherte Sitzungs-ID.
+  const { runPaymentRecovery } = await import("@/lib/payments");
+  const originalFetch = globalThis.fetch;
+  const creates: Array<{ key: string; body: string }> = [];
+  const expiries: string[] = [];
+  const sessionsByKey = new Map<string, string>();
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/v1/checkout/sessions") && init?.method === "POST") {
+      const key = new Headers(init.headers).get("idempotency-key") ?? "";
+      creates.push({ key, body: String(init.body ?? "") });
+      let id = sessionsByKey.get(key);
+      if (!id) {
+        id = `cs_r5_retrieved_${sessionsByKey.size + 1}`;
+        sessionsByKey.set(key, id);
+      }
+      return new Response(JSON.stringify({ id, url: `https://checkout.test/${id}` }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/v1/checkout/sessions/") && url.endsWith("/expire")) {
+      const id = decodeURIComponent(url.split("/v1/checkout/sessions/")[1].split("/expire")[0]);
+      expiries.push(id);
+      return new Response(JSON.stringify({ id, status: "expired" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    throw new Error(`unerwarteter externer Aufruf im R5-Upgrade-Fall: ${url}`);
+  }) as typeof fetch;
+  try {
+    const summary = await runPaymentRecovery({ now: Date.now(), ownerPrefix: "r5-upgrade-recovery" });
+    assert.equal(summary.checkoutAttemptsClosed, 2, "beide R5-expiring-Vorgänge bestätigt beendet");
+    assert.equal(summary.checkoutAttemptsExpiryFailed, 0);
+    assert.equal(summary.checkoutAttemptsUnresolved, 2, "beide unbekannten creating-Vorgänge bleiben sichtbar");
+    assert.equal(summary.openCheckoutAttempts, 3, "ready + zwei creating bleiben offen");
+    assert.equal(creates.length, 1, "genau ein Abruf über den alten R5-Schlüssel");
+    assert.equal(creates[0].key, "checkout-attempt-att-r5-expiring-unknown");
+    assert.match(creates[0].body, /price_month_migration_r5/);
+    assert.deepEqual(expiries.sort(), ["cs_r5_expiring", "cs_r5_retrieved_1"]);
+    const resolvedUnknown = get<{ status: string; provider_session_id: string | null; provider_result_unknown: number; last_error: string | null }>(
+      `SELECT status, provider_session_id, provider_result_unknown, last_error FROM checkout_attempts WHERE id = 'att-r5-expiring-unknown'`,
+    )!;
+    assert.equal(resolvedUnknown.status, "expired");
+    assert.equal(resolvedUnknown.provider_session_id, "cs_r5_retrieved_1");
+    assert.equal(resolvedUnknown.provider_result_unknown, 0);
+    assert.equal(resolvedUnknown.last_error, null);
+    assert.equal(
+      get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-r5-expiring-failed'`)!.status,
+      "expired",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  integrity();
+} else if (mode === "r5-checkout-reopen") {
+  // Mehrfache Initialisierung auf derselben R5->R6-Datenbank: keine Duplikate,
+  // keine Änderung an abgeschlossenen oder historischen Zeilen.
+  const cols = all<{ name: string }>(`PRAGMA table_info(checkout_attempts)`).map((r) => r.name);
+  for (const name of R5_CHECKOUT_COLUMNS) assert.ok(cols.includes(name), `Spalte ${name} bleibt nach erneutem Start erhalten`);
+  const indexes = all<{ name: string }>(`PRAGMA index_list(checkout_attempts)`).map((r) => r.name);
+  assert.equal(indexes.filter((name) => name === "idx_checkout_attempt_recovery").length, 1, "Recovery-Index bleibt einmalig");
+  assert.equal(markerCount(), 1);
+  assert.equal(markerV2Count(), 1);
+  const silent = get<{ provider_result_unknown: number; provider_attempts: number; status: string }>(
+    `SELECT provider_result_unknown, provider_attempts, status FROM checkout_attempts WHERE id = 'att-r5-creating-silent'`,
+  )!;
+  assert.equal(silent.provider_result_unknown, 1);
+  assert.equal(silent.provider_attempts, 1);
+  assert.equal(silent.status, "creating");
+  const failed = get<{ status: string; provider_result_unknown: number; provider_attempts: number }>(
+    `SELECT status, provider_result_unknown, provider_attempts FROM checkout_attempts WHERE id = 'att-r5-failed-http'`,
+  )!;
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.provider_result_unknown, 0);
+  assert.equal(failed.provider_attempts, 0);
+  assert.equal(get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-r5-ready'`)!.status, "ready");
+  assert.equal(get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-r5-expiring-unknown'`)!.status, "expired");
+  integrity();
+} else if (mode === "r6-interrupted") {
+  // Unterbrochene R6-Migration: vorhandene Teilspalten bleiben, fehlende
+  // Spalten/Index werden additiv ergänzt und der Backfill läuft vollständig.
+  const cols = all<{ name: string }>(`PRAGMA table_info(checkout_attempts)`).map((r) => r.name);
+  for (const name of R5_CHECKOUT_COLUMNS) assert.ok(cols.includes(name), `Spalte ${name} muss nach unterbrochener Migration existieren`);
+  const indexes = all<{ name: string }>(`PRAGMA index_list(checkout_attempts)`).map((r) => r.name);
+  assert.ok(indexes.includes("idx_checkout_attempt_recovery"));
+  const silent = get<{ provider_result_unknown: number; provider_attempts: number }>(
+    `SELECT provider_result_unknown, provider_attempts FROM checkout_attempts WHERE id = 'att-r5-creating-silent'`,
+  )!;
+  assert.equal(silent.provider_result_unknown, 1);
+  assert.equal(silent.provider_attempts, 1);
+  assert.equal(
+    get<{ expiry_attempts: number }>(`SELECT expiry_attempts FROM checkout_attempts WHERE id = 'att-r5-expiring-failed'`)!.expiry_attempts,
+    2,
+  );
+  assert.equal(get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-r5-failed-http'`)!.status, "failed");
+  integrity();
+} else if (mode === "r5-concurrent-start") {
+  // Zwei Prozesse starten gleichzeitig auf einer vorhandenen R5-Datenbank.
+  const cols = all<{ name: string }>(`PRAGMA table_info(checkout_attempts)`).map((r) => r.name);
+  for (const name of R5_CHECKOUT_COLUMNS) assert.ok(cols.includes(name), `Spalte ${name} sichtbar nach parallelem Start`);
+  const indexes = all<{ name: string }>(`PRAGMA index_list(checkout_attempts)`).map((r) => r.name);
+  assert.equal(indexes.filter((name) => name === "idx_checkout_attempt_recovery").length, 1);
+  const silent = get<{ provider_result_unknown: number; provider_attempts: number }>(
+    `SELECT provider_result_unknown, provider_attempts FROM checkout_attempts WHERE id = 'att-r5-creating-silent'`,
+  )!;
+  assert.equal(silent.provider_result_unknown, 1);
+  assert.equal(silent.provider_attempts, 1);
+  integrity();
+} else if (mode === "r6-roundtrip-a") {
+  // R6-Datenbank mit offenen/unklaren/expiring Vorgängen; danach wird ein
+  // expliziter Schema-Rückfall auf R5 simuliert (Entfernen der R6-Spalten und
+  // des R6-Index) und R5-Code schreibt auf der Datenbank weiter.
+  const now = Date.now();
+  const cols = all<{ name: string }>(`PRAGMA table_info(checkout_attempts)`).map((r) => r.name);
+  for (const name of R5_CHECKOUT_COLUMNS) assert.ok(cols.includes(name));
+  seedUserWithSubscriptionStatus("rt-open", "none");
+  seedUserWithSubscriptionStatus("rt-ready", "none");
+  seedUserWithSubscriptionStatus("rt-expiring", "none");
+  seedUserWithSubscriptionStatus("rt-old", "none");
+  insertAttempt({ id: "att-r6-open", userId: "rt-open", status: "creating", sessionId: null, expiresAt: new Date(now + 3_600_000).toISOString(), createdAt: new Date(now - 600_000).toISOString() });
+  insertAttempt({ id: "att-r6-ready", userId: "rt-ready", status: "ready", sessionId: "cs_rt_ready", expiresAt: new Date(now + 3_600_000).toISOString(), createdAt: new Date(now - 300_000).toISOString() });
+  insertAttempt({ id: "att-r6-expiring", userId: "rt-expiring", status: "expiring", sessionId: "cs_rt_expiring", expiresAt: new Date(now - 600_000).toISOString(), createdAt: new Date(now - 1_200_000).toISOString() });
+  run(`UPDATE checkout_attempts SET provider_result_unknown = 1, provider_attempts = 1, next_attempt_at = ? WHERE id = 'att-r6-open'`, new Date(now + 60_000).toISOString());
+  run(`UPDATE checkout_attempts SET close_reason = 'ttl_elapsed', expiry_attempts = 1, last_error = 'expire_failed', next_attempt_at = ? WHERE id = 'att-r6-expiring'`, new Date(now + 60_000).toISOString());
+
+  // R6-Schema-Rückfall auf R5.
+  run(`DROP INDEX idx_checkout_attempt_recovery`);
+  for (const name of R5_CHECKOUT_COLUMNS) run(`ALTER TABLE checkout_attempts DROP COLUMN ${name}`);
+  const afterDrop = all<{ name: string }>(`PRAGMA table_info(checkout_attempts)`).map((r) => r.name);
+  for (const name of R5_CHECKOUT_COLUMNS) assert.ok(!afterDrop.includes(name), `R5-Schema kennt ${name} nicht`);
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM checkout_attempts`)!.c, 3, "R5-Rückfall erhält alle Vorgänge");
+
+  // R5-Code führt seine Recovery aus und legt einen neuen R5-Vorgang an.
+  run(`UPDATE checkout_attempts SET status = 'expired', closed_at = ?, close_reason = 'ttl_elapsed', last_error = NULL WHERE id = 'att-r6-expiring'`, new Date(now).toISOString());
+  run(
+    `INSERT INTO checkout_attempts
+       (id, user_id, provider, interval, price_id, coupon_id, email, locale,
+        consent_accepted_at, consent_version, idempotency_key, status,
+        provider_session_id, provider_session_url, claim_owner, claim_expires_at,
+        subscription_state_version, expires_at, created_at, updated_at, closed_at,
+        close_reason, expiry_attempts, last_error)
+     VALUES ('att-r5-after-rollback', 'rt-old', 'stripe', 'month', 'price_month_migration_r5', NULL,
+             'rt-old@example.test', 'de', '2026-07-01T00:00:00.000Z', '2026-01',
+             'checkout-attempt-att-r5-after-rollback', 'creating', NULL, NULL, NULL, NULL,
+             0, ?, ?, ?, NULL, NULL, 0, 'HTTP 503 rollback')`,
+    new Date(now + 3_600_000).toISOString(),
+    new Date(now - 1_000).toISOString(),
+    new Date(now - 1_000).toISOString(),
+  );
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM checkout_attempts`)!.c, 4);
+  assert.equal(get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-r6-open'`)!.status, "creating");
+  assert.equal(get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-r6-ready'`)!.status, "ready");
+  assert.equal(get<{ status: string }>(`SELECT status FROM checkout_attempts WHERE id = 'att-r6-expiring'`)!.status, "expired");
+  integrity();
+} else if (mode === "r6-roundtrip-b") {
+  // Wiederupgrade R5 -> R6 nach Schema-Rückfall: additive Spalten/Index werden
+  // wiederhergestellt, bestehende Vorgänge bleiben erhalten und offene
+  // Vorgänge ohne Sitzung werden erneut konservativ als unbekannt markiert.
+  const cols = all<{ name: string }>(`PRAGMA table_info(checkout_attempts)`).map((r) => r.name);
+  for (const name of R5_CHECKOUT_COLUMNS) assert.ok(cols.includes(name), `Spalte ${name} nach Wiederupgrade vorhanden`);
+  const indexes = all<{ name: string }>(`PRAGMA index_list(checkout_attempts)`).map((r) => r.name);
+  assert.ok(indexes.includes("idx_checkout_attempt_recovery"));
+  const oldRow = get<{ provider_result_unknown: number; provider_attempts: number }>(
+    `SELECT provider_result_unknown, provider_attempts FROM checkout_attempts WHERE id = 'att-r5-after-rollback'`,
+  )!;
+  assert.equal(oldRow.provider_result_unknown, 1);
+  assert.equal(oldRow.provider_attempts, 1);
+  const open = get<{ status: string; provider_result_unknown: number; provider_attempts: number }>(
+    `SELECT status, provider_result_unknown, provider_attempts FROM checkout_attempts WHERE id = 'att-r6-open'`,
+  )!;
+  assert.equal(open.status, "creating");
+  assert.equal(open.provider_result_unknown, 1, "R6-Vorgang bleibt nach Schema-Rückfall/Wiederupgrade unbekannt");
+  assert.equal(open.provider_attempts, 1);
+  const ready = get<{ status: string; provider_session_id: string | null; provider_result_unknown: number; provider_attempts: number }>(
+    `SELECT status, provider_session_id, provider_result_unknown, provider_attempts FROM checkout_attempts WHERE id = 'att-r6-ready'`,
+  )!;
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.provider_session_id, "cs_rt_ready");
+  assert.equal(ready.provider_result_unknown, 0);
+  assert.equal(ready.provider_attempts, 0);
+  const expired = get<{ status: string; close_reason: string | null; last_error: string | null }>(
+    `SELECT status, close_reason, last_error FROM checkout_attempts WHERE id = 'att-r6-expiring'`,
+  )!;
+  assert.equal(expired.status, "expired");
+  assert.equal(expired.close_reason, "ttl_elapsed");
+  assert.equal(expired.last_error, null);
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM checkout_attempts`)!.c, 4);
+  assert.equal(markerCount(), 1);
+  assert.equal(markerV2Count(), 1);
+  integrity();
 } else if (mode === "concurrent-start") {
   assert.equal(markerCount(), 1);
   assert.equal(markerV2Count(), 1);
   const cols = all<{ name: string }>(`PRAGMA table_info(subscription_events)`).map((r) => r.name);
   for (const name of ["processed_at", "processing_state", "event_created", "processing_attempts", "reconciliation_note"]) {
     assert.ok(cols.includes(name), `Spalte ${name} sichtbar nach Sperre`);
+  }
+  const checkoutCols = all<{ name: string }>(`PRAGMA table_info(checkout_attempts)`).map((r) => r.name);
+  for (const name of R5_CHECKOUT_COLUMNS) {
+    assert.ok(checkoutCols.includes(name), `Spalte checkout_attempts.${name} sichtbar nach parallelem Start`);
   }
   integrity();
 } else {

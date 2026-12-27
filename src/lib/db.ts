@@ -228,6 +228,36 @@ function migrateLocked(db: DatabaseSync) {
 
   migratePaymentEventsLocked(db);
 
+  // WP-01 R6: Additive Spalten für unbekannte Anbieterergebnisse, getrennte
+  // Ablauf-Lease sowie faire, begrenzte Checkout-Recovery (R5-01/R5-02).
+  addColumn(db, "checkout_attempts", "provider_result_unknown", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "checkout_attempts", "provider_attempts", "INTEGER NOT NULL DEFAULT 0");
+  addColumn(db, "checkout_attempts", "expiry_claim_owner", "TEXT");
+  addColumn(db, "checkout_attempts", "expiry_claim_expires_at", "TEXT");
+  addColumn(db, "checkout_attempts", "next_attempt_at", "TEXT");
+  addColumn(db, "checkout_attempts", "auto_retry_exhausted", "INTEGER NOT NULL DEFAULT 0");
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_checkout_attempt_recovery ON checkout_attempts(status, next_attempt_at, expiry_claim_expires_at, created_at)",
+  );
+  // Upgrade von R5: Jeder offene Vorgang ohne Sitzungs-ID kann trotz
+  // HTTP-Fehler, Antwortverlust oder Prozessabbruch eine Sitzung erzeugt
+  // haben. Er wird deshalb als versucht und unbekannt markiert und weiter mit
+  // demselben Schlüssel geklärt; er verschwindet nicht still als failed und
+  // wird nicht fälschlich als nie an den Anbieter gesendet abgeschlossen.
+  db.exec(
+    `UPDATE checkout_attempts
+     SET provider_attempts = 1
+     WHERE provider_attempts = 0
+       AND provider_session_id IS NULL
+       AND status IN ('creating', 'expiring')`,
+  );
+  db.exec(
+    `UPDATE checkout_attempts
+     SET provider_result_unknown = 1
+     WHERE provider_session_id IS NULL
+       AND status IN ('creating', 'expiring')`,
+  );
+
   // WP-01 R5: Offene Checkout-Vorgänge beim Start abgleichen. Ein noch
   // gültiger Vorgang mit unverändertem Abo bleibt erhalten (Neustart setzt
   // ihn fort). Abgelaufene Vorgänge und Vorgänge, deren Abo sich ohne sie

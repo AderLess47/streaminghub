@@ -2350,12 +2350,19 @@ await check("R3-02: Checkout-Erstellung und Bestätigung gleichzeitig sowie Fehl
   seedUser("r3-02-normal");
   let fail = false;
   let creates = 0;
+  const sessionsByKey = new Map<string, string>();
   await withFetch(
-    async (url) => {
+    async (url, init) => {
       if (url.endsWith("/v1/checkout/sessions")) {
         creates++;
         if (fail) return jsonResponse({ error: { message: "down" } }, 500);
-        return checkoutTestResponse(`cs_ok_${creates}`);
+        const key = new Headers(init?.headers).get("idempotency-key") ?? `ohne-schluessel-${creates}`;
+        let sessionId = sessionsByKey.get(key);
+        if (!sessionId) {
+          sessionId = `cs_ok_${creates}`;
+          sessionsByKey.set(key, sessionId);
+        }
+        return checkoutTestResponse(sessionId);
       }
       if (url.endsWith("/expire")) throw new Error("Normalfall darf nicht stornieren");
       throw new Error(`unerwarteter externer Aufruf: ${url}`);
