@@ -12,6 +12,7 @@
  */
 
 import { ZodError, type ZodTypeAny } from "zod";
+import { BODY_LIMITS, BodyReadError, readBodyText, type BodyLimitOptions } from "@/lib/http-limits";
 
 /* --------------------------------- Session -------------------------------- */
 
@@ -31,6 +32,15 @@ export async function requireUser(): Promise<SessionUser> {
 
 /** Wie im Original `null` statt eines Fehlers – für Routen ohne Anmeldepflicht. */
 export async function getSessionUser(): Promise<SessionUser | null> {
+  return sessionUser;
+}
+
+/** Wie im Original: `null`, solange die zweite Faktorprüfung aussteht. */
+export async function getFullyAuthenticatedUser(): Promise<SessionUser | null> {
+  return sessionUser;
+}
+
+export async function getSessionActor(): Promise<SessionUser | null> {
   return sessionUser;
 }
 
@@ -152,25 +162,41 @@ export function tooManyRequests(retryAfterSeconds: number): Response {
 export { clientIp } from "@/lib/client-ip";
 
 /** Gleiche Regeln wie `isSameOrigin` in `src/lib/api.ts`. */
-export function isSameOrigin(request: Request): boolean {
-  const origin = request.headers.get("origin");
-  const host = request.headers.get("host");
-  if (!origin) return true;
-  if (!host) return false;
-  try {
-    return new URL(origin).host === host;
-  } catch {
-    return false;
+export { isSameOrigin } from "@/lib/request-origin";
+
+function bodyErrorMessage(error: BodyReadError): string {
+  switch (error.kind) {
+    case "too_large":
+      return "Die Anfrage ist zu groß.";
+    case "timeout":
+      return "Die Anfrage hat zu lange gedauert.";
+    case "invalid_length":
+      return "Ungültige Länge der Anfrage.";
+    default:
+      return "Ungültiger JSON-Body.";
   }
 }
 
 export async function parseBody<S extends ZodTypeAny>(
   request: Request,
   schema: S,
+  options: BodyLimitOptions = {},
 ): Promise<{ ok: true; data: unknown } | { ok: false; response: Response }> {
+  let payload: string;
+  try {
+    payload = await readBodyText(request, {
+      maxBytes: options.maxBytes ?? BODY_LIMITS.JSON_DEFAULT.maxBytes,
+      timeoutMs: options.timeoutMs ?? BODY_LIMITS.JSON_DEFAULT.timeoutMs,
+    });
+  } catch (error) {
+    if (error instanceof BodyReadError) {
+      return { ok: false, response: apiError("invalid_request", bodyErrorMessage(error)) };
+    }
+    return { ok: false, response: apiError("invalid_request", "Ungültiger JSON-Body.") };
+  }
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = JSON.parse(payload);
   } catch {
     return { ok: false, response: apiError("invalid_request", "Ungültiger JSON-Body.") };
   }

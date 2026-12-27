@@ -63,7 +63,16 @@ Geprüft wurden die Tabellen in `src/lib/schema.ts` gegen die Datenschutzerklär
 | Widerruf und Kündigung | `contract_requests` | § 5/§ 12 – **ergänzt** |
 | Support und Kontakt | `support_tickets`, `ticket_messages`, `contact_messages` | § 6 |
 | E-Mail-Ausgang | `outbox_emails` | § 7 |
-| Audit und Zugriffe | `audit_log`, `request_log` | § 10; `request_log` wird nicht personenbezogen gespeichert |
+| Audit und Zugriffe | `audit_log`; `request_log` (nur Altbestand) | § 10; `request_log` wird nicht personenbezogen gespeichert |
+
+**`request_log` (Altbestand):** Die Tabelle ist nicht mehr Teil des aktuellen
+Schemas (`src/lib/schema.ts`) und wird von Anwendungs- und Wartungswegen weder
+beschrieben noch gelesen. In bestehenden Datenbanken bleiben die Tabelle und
+bereits protokollierte Altzeilen unverändert erhalten (keine automatische
+Löschung, keine DROP-Migration); neue Zugriffe werden dort nicht ergänzt.
+Soweit die Tabelle personenbeziehbare Zugriffsdaten enthält, unterliegt der
+Altbestand denselben Löschfristen und Betreiberpflichten wie die übrigen
+Protokolle und ist bei Bedarf manuell nach dem Löschkonzept zu entfernen.
 
 Bewusst **nicht** gespeichert: Zahlungs- und Kartendaten, Playlist-Inhalte,
 Stream-Verläufe außerhalb der Premium-Positionen, keine Analyse- oder

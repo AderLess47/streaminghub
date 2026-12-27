@@ -1,16 +1,25 @@
+import { Pager } from "@/components/pager";
 import { Alert, Badge, PageHeader } from "@/components/ui";
 import { FormStatus } from "@/components/form-status";
 import { getI18n } from "@/i18n";
 import { releaseEmailSuppressionAction, retryEmailAction } from "@/lib/actions/admin";
-import { all } from "@/lib/db";
+import { all, get } from "@/lib/db";
 import { isEmailConfigured } from "@/lib/env";
+import { parsePage } from "@/lib/pagination";
 import { requireStaff } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
-export default async function AdminEmailsPage() {
+export default async function AdminEmailsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ page?: string }>;
+}) {
   await requireStaff();
   const { t, locale } = await getI18n();
+  const params = await searchParams;
+  const total = get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)?.c ?? 0;
+  const page = parsePage(params.page, total);
 
   const mails = all<{
     id: string;
@@ -23,10 +32,15 @@ export default async function AdminEmailsPage() {
     attempts: number;
     created_at: string;
     error: string | null;
+    delivery_expires_at: string | null;
   }>(
-    `SELECT id, to_email, subject, body_text, kind, status, provider_status, attempts, created_at, error
-     FROM outbox_emails ORDER BY created_at DESC LIMIT 50`,
+    `SELECT id, to_email, subject, body_text, kind, status, provider_status, attempts, created_at, error,
+            delivery_expires_at
+     FROM outbox_emails ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+    page.pageSize,
+    page.offset,
   );
+  const nowMs = Date.now();
 
   const suppressions = all<{ email: string; reason: string; created_at: string }>(
     `SELECT email, reason, created_at FROM email_suppressions ORDER BY created_at DESC LIMIT 25`,
@@ -56,21 +70,35 @@ export default async function AdminEmailsPage() {
                   {mail.provider_status ? ` · ${mail.provider_status}` : ""} · {mail.attempts}
                 </p>
               </div>
-              <Badge tone={mail.status === "sent" ? "ok" : mail.status === "failed" ? "danger" : "warn"}>
+              <Badge
+                tone={
+                  mail.status === "sent"
+                    ? "ok"
+                    : mail.status === "failed"
+                      ? "danger"
+                      : mail.status === "canceled"
+                        ? "neutral"
+                        : "warn"
+                }
+              >
                 {mail.status === "sent"
                   ? t.admin.emails.sent
                   : mail.status === "failed"
                     ? t.admin.emails.failed
-                    : mail.status === "suppressed"
-                      ? t.admin.emails.suppressed
-                      : t.admin.emails.queued}
+                    : mail.status === "canceled"
+                      ? t.admin.emails.canceled
+                      : mail.status === "suppressed"
+                        ? t.admin.emails.suppressed
+                        : t.admin.emails.queued}
               </Badge>
             </summary>
             <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-line/50 bg-ink/60 p-3 text-[0.7rem] leading-relaxed text-slate-300">
               {mail.body_text}
             </pre>
             {mail.error ? <p className="mt-2 text-[0.68rem] text-rose-300">{mail.error}</p> : null}
-            {mail.status !== "sent" && mail.status !== "suppressed" && isEmailConfigured() ? (
+            {(mail.status === "queued" || mail.status === "failed") &&
+            !(mail.delivery_expires_at && Date.parse(mail.delivery_expires_at) > nowMs) &&
+            isEmailConfigured() ? (
               <form action={retryEmailAction} className="mt-3">
                 <input type="hidden" name="emailId" value={mail.id} />
                 <FormStatus label={t.ui.saving} />
@@ -83,6 +111,17 @@ export default async function AdminEmailsPage() {
         ))}
         {mails.length === 0 ? <p className="text-xs text-muted">{t.admin.emails.empty}</p> : null}
       </div>
+
+      <Pager
+        basePath="/admin/emails"
+        params={{}}
+        page={page.page}
+        pages={page.pages}
+        total={page.total}
+        previousLabel={t.ui.previous}
+        nextLabel={t.ui.next}
+        pageLabel={t.ui.pageOf}
+      />
 
       <section className="card p-4">
         <h2 className="text-base font-semibold">{t.admin.emails.suppressionsTitle}</h2>

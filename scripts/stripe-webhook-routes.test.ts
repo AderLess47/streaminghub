@@ -212,7 +212,9 @@ await check("unpaid mailt, Duplikat nicht, Nachzahlung und zweiter Ablauf", asyn
   assert.equal(mailCount(), 1);
 
   const paid = eventBody("evt_paid_1", "invoice.paid", {
+    id: "in_cycle",
     customer: "cus_cycle",
+    subscription: "sub_cycle",
     lines: { data: [{ period: { end: P1 } }] },
   });
   assert.equal((await stripeWebhook(webhookRequest(paid, sign(paid)))).status, 200);

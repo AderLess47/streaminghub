@@ -7,9 +7,8 @@ export const SCHEMA_SQL = `
 -- Indexes on columns added by migrate() (e.g. customer_playlists.device_id,
 -- outbox_emails.provider_id) are created inside migrate() after the column exists;
 -- otherwise CREATE INDEX fails on an old database before migrate() can run.
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
+-- PRAGMAs (busy_timeout, WAL, foreign_keys) setzt die Verbindungs-
+-- initialisierung in db.ts bzw. scripts/init-db.mjs vor der Transaktion.
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
@@ -22,7 +21,8 @@ CREATE TABLE IF NOT EXISTS users (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   last_login_at TEXT,
-  disabled_at TEXT
+  disabled_at TEXT,
+  credential_version INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -31,11 +31,13 @@ CREATE TABLE IF NOT EXISTS sessions (
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
-  mfa_ok INTEGER NOT NULL DEFAULT 1,
+  mfa_ok INTEGER NOT NULL DEFAULT 0,
+  auth_version INTEGER NOT NULL DEFAULT 0,
   ip TEXT,
   user_agent TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
 CREATE TABLE IF NOT EXISTS auth_tokens (
   id TEXT PRIMARY KEY,
@@ -47,6 +49,7 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
   used_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id, kind);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_hash ON auth_tokens(token_hash);
 
 CREATE TABLE IF NOT EXISTS mfa_secrets (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -81,6 +84,8 @@ CREATE TABLE IF NOT EXISTS customer_playlists (
   updated_at TEXT NOT NULL
 );
 
+-- Legacy-Tabelle: wird von älteren Geräteversionen erwartet und beim
+-- Entkoppeln weiterhin mit markiert. Aktive Tokens laufen über device-auth.ts.
 CREATE TABLE IF NOT EXISTS device_tokens (
   token_hash TEXT PRIMARY KEY,
   device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -106,6 +111,7 @@ CREATE TABLE IF NOT EXISTS pairing_requests (
   ip TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pairing_prefix ON pairing_requests(code_prefix);
+CREATE INDEX IF NOT EXISTS idx_pairing_code_hash ON pairing_requests(code_hash);
 
 CREATE TABLE IF NOT EXISTS subscriptions (
   id TEXT PRIMARY KEY,
@@ -135,9 +141,69 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   coupon_id TEXT,                    -- Rabatt aus Checkout oder Kündigungs-Rettung
   retention_outcome TEXT,            -- accepted | declined (Kündigungs-Rettung)
   retention_decided_at TEXT,
+  -- Jüngster angewendeter Zahlungs-/Abo-Ereigniszeitpunkt (ISO, Sekunden);
+  -- ältere Ereignisse dürfen den Zustand nicht mehr zurücksetzen.
+  event_watermark TEXT,
+  -- Fachliche Revision des Abonnements (WP-01 R2): steigt bei jeder Änderung
+  -- an Status, Anbieter, Identität, Laufzeit, Kündigung oder Wasserzeichen.
+  -- Lang laufende externe Abfragen prüfen diesen Stand atomar vor dem Schreiben.
+  state_version INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+-- Dauerhafte Reservierung eines logischen Checkout-Vorgangs (WP-01 R5).
+-- Pro Konto ist höchstens ein aktiver Vorgang zulässig; eine wiederholte
+-- Anfrage setzt den vorhandenen Vorgang fort, solange seine Parameter und
+-- sein Zustimmungsnachweis gelten. Anbieteraufrufe verwenden ausschließlich
+-- den gespeicherten Idempotenzschlüssel dieses Vorgangs.
+CREATE TABLE IF NOT EXISTS checkout_attempts (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL DEFAULT 'stripe',
+  interval TEXT NOT NULL,               -- month | year
+  price_id TEXT NOT NULL,
+  coupon_id TEXT,
+  email TEXT NOT NULL,
+  locale TEXT NOT NULL,
+  consent_accepted_at TEXT,
+  consent_version TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'creating', -- creating | ready | expiring | completed | expired | aborted | superseded | failed
+  provider_session_id TEXT UNIQUE,
+  provider_session_url TEXT,
+  claim_owner TEXT,
+  claim_expires_at TEXT,
+  subscription_state_version INTEGER NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  closed_at TEXT,
+  close_reason TEXT,
+  expiry_attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  -- WP-01 R6: Ergebnis der Anbietererstellung darf nicht durch HTTP-Fehler
+  -- als sicher gescheitert gelten. 1 = Anbieterzustand unbekannt (gleicher
+  -- Schlüssel und gleiche Parameter bis zur bestätigten Klärung).
+  provider_result_unknown INTEGER NOT NULL DEFAULT 0,
+  provider_attempts INTEGER NOT NULL DEFAULT 0,
+  -- Getrennte Lease für Ablauf-/Recovery-Anbieteraufrufe (überlappende Läufe).
+  expiry_claim_owner TEXT,
+  expiry_claim_expires_at TEXT,
+  -- Persistente Fälligkeit und begrenzter automatischer Wiederanlauf (R5-02).
+  next_attempt_at TEXT,
+  auto_retry_exhausted INTEGER NOT NULL DEFAULT 0,
+  -- WP-01 R7: Herkunft der Zeile. R7 schreibt 'r7'; Zeilen aus R5/R6 oder
+  -- Defaults des Altcodes bleiben 'legacy' und dürfen nicht allein wegen
+  -- provider_attempts=0 als nie gesendet gelten.
+  attempt_origin TEXT NOT NULL DEFAULT 'legacy'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_checkout_attempt_active
+  ON checkout_attempts(user_id) WHERE status IN ('creating', 'ready', 'expiring');
+CREATE INDEX IF NOT EXISTS idx_checkout_attempt_status
+  ON checkout_attempts(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_checkout_attempt_session
+  ON checkout_attempts(provider_session_id);
 
 CREATE TABLE IF NOT EXISTS subscription_events (
   id TEXT PRIMARY KEY,
@@ -146,8 +212,48 @@ CREATE TABLE IF NOT EXISTS subscription_events (
   event_type TEXT NOT NULL,
   provider_event_id TEXT UNIQUE,
   payload TEXT NOT NULL,
+  -- NULL = noch nicht angewendet (Retry/Abstimmung offen).
+  processed_at TEXT,
+  -- pending | processing | done | legacy | ignored | ambiguous
+  -- 'legacy' ist der Default für Altcode-Inserts und gilt als abgeschlossen.
+  processing_state TEXT NOT NULL DEFAULT 'legacy',
+  claim_owner TEXT,
+  claim_expires_at TEXT,
+  -- Ereigniszeitpunkt aus Stripe.created (ISO); für Wiederanlauf ohne Webhook-Body.
+  event_created TEXT,
+  -- Anzahl der Übernahmeversuche; begrenzt automatische Wiederholungen.
+  processing_attempts INTEGER NOT NULL DEFAULT 0,
+  -- Nächster automatischer Wiederholungszeitpunkt (R3); NULL = sofort fällig.
+  next_attempt_at TEXT,
+  last_error TEXT,
+  -- Grund der Klassifikation/Abstimmung (z. B. legacy_without_attribution).
+  reconciliation_note TEXT,
+  -- Ursprünglicher processed_at-Wert vor einer R2-Reklassifikation.
+  legacy_processed_at TEXT,
   created_at TEXT NOT NULL
 );
+
+-- Belege zur Rechnungsidentität (WP-01 R2): Ein bezahlter Rechnungsvorgang
+-- darf nicht durch einen verspäteten Fehlversuch derselben Rechnung mit
+-- gleichem oder älterem Zeitstempel zurückgesetzt werden. Unterschiedliche
+-- Rechnungen bleiben unabhängig.
+CREATE TABLE IF NOT EXISTS subscription_invoice_states (
+  provider TEXT NOT NULL,
+  invoice_id TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  subscription_id TEXT,
+  paid_event_id TEXT,
+  paid_created TEXT,
+  paid_at TEXT,
+  failed_event_id TEXT,
+  failed_created TEXT,
+  failed_attempt INTEGER,
+  state TEXT NOT NULL DEFAULT 'open', -- open | paid | failed | conflict
+  reconciliation_note TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, invoice_id)
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_states_user ON subscription_invoice_states(user_id);
 
 CREATE TABLE IF NOT EXISTS support_tickets (
   id TEXT PRIMARY KEY,
@@ -170,6 +276,8 @@ CREATE TABLE IF NOT EXISTS ticket_messages (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ticket_messages_ticket ON ticket_messages(ticket_id);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(user_id);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status);
 
 CREATE TABLE IF NOT EXISTS contact_messages (
   id TEXT PRIMARY KEY,
@@ -229,14 +337,22 @@ CREATE TABLE IF NOT EXISTS outbox_emails (
   subject TEXT NOT NULL,
   body_text TEXT NOT NULL,
   kind TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'queued',  -- queued | sent | failed
+  status TEXT NOT NULL DEFAULT 'queued',  -- queued | sent | failed | suppressed | canceled
   provider_id TEXT,
   provider_status TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
   last_attempt_at TEXT,
   error TEXT,
   created_at TEXT NOT NULL,
-  sent_at TEXT
+  sent_at TEXT,
+  -- Idempotenter Auftragsschlüssel (z. B. Mailmarker) und Bezug zum Ereignis.
+  dedupe_key TEXT,
+  correlation_id TEXT,
+  -- Kurzzeitige Zustell-Lease gegen parallele Doppelzustellung (WP-01 R2).
+  delivery_owner TEXT,
+  delivery_expires_at TEXT,
+  -- Nächster automatischer Zustellzeitpunkt (R3); NULL = sofort fällig.
+  next_attempt_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS email_suppressions (
@@ -314,6 +430,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subs_amazon_customer
 CREATE UNIQUE INDEX IF NOT EXISTS idx_subs_apple_customer
   ON subscriptions(provider_customer_id) WHERE provider = 'apple';
 
+CREATE INDEX IF NOT EXISTS idx_subscriptions_status ON subscriptions(status);
+CREATE INDEX IF NOT EXISTS idx_devices_status ON devices(status);
+CREATE INDEX IF NOT EXISTS idx_contact_status ON contact_messages(status);
+CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox_emails(status, created_at);
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
+
 -- Cross-device resume for premium accounts: one position per title and user.
 CREATE TABLE IF NOT EXISTS watch_progress (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -337,11 +463,4 @@ CREATE TABLE IF NOT EXISTS cloud_backups (
   restored_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cloud_backups_user ON cloud_backups(user_id, created_at);
-
-CREATE TABLE IF NOT EXISTS request_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  route TEXT NOT NULL,
-  status INTEGER NOT NULL,
-  created_at TEXT NOT NULL
-);
 `;

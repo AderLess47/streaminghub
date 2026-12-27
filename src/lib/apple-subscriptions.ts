@@ -11,7 +11,10 @@ import { getEntitlements } from "./entitlements";
 import {
   effectiveStatus,
   ensureSubscription,
+  eventWatermark,
   getSubscription,
+  markSubscriptionWatermark,
+  queueStoreSubscriptionEndedTx,
   type SubscriptionStatus,
 } from "./payments";
 import { transactionState } from "./apple-iap";
@@ -69,7 +72,7 @@ function writeSubscriptionState(params: {
   run(
     `UPDATE subscriptions SET plan = 'premium', status = ?, channel = 'apple', provider = 'apple',
        provider_customer_id = ?, provider_subscription_id = ?, current_period_end = ?,
-       cancel_at_period_end = 0, updated_at = ?
+       cancel_at_period_end = 0, state_version = state_version + 1, updated_at = ?
      WHERE user_id = ?`,
     state.status,
     tx.originalTransactionId,
@@ -78,6 +81,8 @@ function writeSubscriptionState(params: {
     nowIso(),
     params.userId,
   );
+  // Auch Store-Änderungen sind neuer als ältere Stripe-Ereignisse.
+  markSubscriptionWatermark(params.userId, eventWatermark());
 }
 
 function saveReceipt(params: {
@@ -143,36 +148,52 @@ export function applyVerifiedTransaction(params: {
  * abgelaufen und hat die App keine Verlängerung gemeldet, endet Premium hier.
  * Verlängerungen kommen als neue Transaktion über `/api/v1/apple/purchase`.
  */
-export function refreshStoredAppleReceipt(userId: string, now = Date.now()) {
+export function refreshStoredAppleReceipt(userId: string, now = Date.now()): string | null {
   const row = getLatestAppleReceipt(userId);
-  if (!row) return;
+  if (!row) return null;
 
   const subscription = getSubscription(userId);
-  if (!subscription || subscription.channel !== "apple") return;
+  if (!subscription || subscription.channel !== "apple") return null;
 
   const end = row.renewal_date ? Date.parse(row.renewal_date) : Number.NaN;
   const expired = !Number.isFinite(end) || end <= now;
-  if (!expired || subscription.status !== "active") return;
+  if (!expired || subscription.status !== "active") return null;
 
-  transaction(() => {
+  return transaction(() => {
     run(
       `UPDATE iap_receipts SET status = 'expired', verified_at = ? WHERE provider = 'apple' AND receipt_id = ?`,
       nowIso(),
       row.receipt_id,
     );
     run(
-      `UPDATE subscriptions SET status = 'canceled', updated_at = ? WHERE user_id = ?`,
+      `UPDATE subscriptions SET status = 'canceled', state_version = state_version + 1,
+         updated_at = ? WHERE user_id = ?`,
       nowIso(),
       userId,
     );
     recordEvent(userId, "apple.subscription.expired", `apple:expired:${row.receipt_id}`, {
       currentPeriodEnd: row.renewal_date,
     });
+    markSubscriptionWatermark(userId, eventWatermark(now));
+    const queued = queueStoreSubscriptionEndedTx({
+      userId,
+      store: "apple",
+      subscriptionKey: `apple:${row.receipt_id}`,
+      periodEnd: row.renewal_date,
+      correlationId: `apple:expired:${row.receipt_id}`,
+    });
+    return queued.outboxId;
   });
 }
 
 export type AppleNotificationOutcome =
-  | { handled: true; notificationType: string; userId: string; status: AppleSubscriptionState["status"] }
+  | {
+      handled: true;
+      notificationType: string;
+      userId: string;
+      status: AppleSubscriptionState["status"];
+      outboxId?: string | null;
+    }
   | {
       handled: false;
       notificationType: string;
@@ -244,7 +265,41 @@ export function applyAppleNotification(
     }
 
     writeSubscriptionState({ userId, transaction: tx, state });
-    return { handled: true as const, notificationType, userId, status: state.status };
+    let outboxId: string | null = null;
+    if (notificationType === "EXPIRED") {
+      const periodEnd =
+        tx.expiresDate === null ? receipt.renewal_date : new Date(tx.expiresDate).toISOString();
+      outboxId = queueStoreSubscriptionEndedTx({
+        userId,
+        store: "apple",
+        subscriptionKey: `apple:${receipt.receipt_id}`,
+        periodEnd,
+        correlationId: `apple:note:${notification.notificationUUID}`,
+      }).outboxId;
+    } else if (notificationType === "REFUND" && state.status === "canceled") {
+      const periodEnd =
+        tx.revocationDate === null
+          ? receipt.renewal_date
+          : new Date(tx.revocationDate).toISOString();
+      const coversPeriodEnd =
+        tx.expiresDate === null ? receipt.renewal_date : new Date(tx.expiresDate).toISOString();
+      outboxId = queueStoreSubscriptionEndedTx({
+        userId,
+        store: "apple",
+        subscriptionKey: `apple:${receipt.receipt_id}`,
+        periodEnd,
+        coversPeriodEnd,
+        reason: "refunded",
+        correlationId: `apple:note:${notification.notificationUUID}`,
+      }).outboxId;
+    }
+    return {
+      handled: true as const,
+      notificationType,
+      userId,
+      status: state.status,
+      ...(outboxId ? { outboxId } : {}),
+    };
   });
 }
 

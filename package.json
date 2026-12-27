@@ -52,6 +52,7 @@
     "test:contracts": "node --experimental-strip-types --import ./scripts/register-ts-extensions.mjs --test src/lib/contract-requests.test.ts",
     "amazon:sync": "node --env-file-if-exists=.env.local scripts/amazon-sync.mjs",
     "trial:jobs": "node --env-file-if-exists=.env.local scripts/trial-jobs.mjs",
+    "payments:recover": "node --env-file-if-exists=.env.local scripts/payment-recovery.mjs",
     "db:init": "node scripts/init-db.mjs",
     "release:apk": "node --env-file-if-exists=.env.local --env-file-if-exists=.env.release scripts/release-apk.mjs",
     "release:sync": "node scripts/release-sync.mjs",
@@ -81,6 +82,10 @@
     "test:data-requests": "node scripts/run-data-requests-tests.mjs",
     "test:change-password": "node scripts/run-change-password-tests.mjs",
     "test:support-tickets": "node scripts/run-support-tickets-tests.mjs",
+    "test:auth-hardening": "node scripts/run-auth-hardening-tests.mjs",
+    "test:payment-hardening": "node scripts/run-payment-hardening-tests.mjs",
+    "test:request-limits": "node scripts/run-request-limits-tests.mjs",
+    "test:origin-standalone": "node scripts/verify-origin-standalone.mjs",
     "test:withdrawal-cancellation": "node scripts/run-withdrawal-cancellation-tests.mjs",
     "test:pending-focus": "node --test scripts/pending-focus.test.mjs",
     "test:contact-form": "node scripts/run-contact-form-tests.mjs",
@@ -93,25 +98,34 @@
     "staging:canary:sweep": "node scripts/staging-canary-sweep.mjs",
     "staging:canary:db-sweep": "node scripts/staging-canary-db-sweep.mjs",
     "retention:purge": "node scripts/contact-retention.mjs",
-    "retention:audit": "node scripts/audit-retention.mjs"
+    "retention:audit": "node scripts/audit-retention.mjs",
+    "maintenance:db": "node scripts/db-maintenance.mjs",
+    "lint": "eslint .",
+    "test:admin-maintenance": "node scripts/run-admin-hardening-tests.mjs"
   },
   "dependencies": {
-    "next": "^15.5.7",
+    "next": "^15.5.29",
     "react": "19.1.1",
     "react-dom": "19.1.1",
-    "zod": "3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@tailwindcss/postcss": "4.1.14",
+    "@eslint/eslintrc": "^3.3.1",
+    "@tailwindcss/postcss": "4.3.5",
     "@types/node": "22.18.6",
     "@types/react": "19.1.13",
     "@types/react-dom": "19.1.9",
-    "tailwindcss": "4.1.14",
+    "eslint": "^9.39.1",
+    "eslint-config-next": "^15.5.29",
+    "tailwindcss": "4.3.5",
     "typescript": "5.9.2",
     "wrangler": "^4.160.0"
   },
+  "overrides": {
+    "postcss": "^8.5.32",
+    "sharp": "^0.35.5"
+  },
   "allowScripts": {
-    "@tailwindcss/oxide@4.1.14": true,
-    "sharp@0.34.5": true
+    "@tailwindcss/oxide@4.1.14": true
   }
 }

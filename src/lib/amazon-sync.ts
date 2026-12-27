@@ -14,7 +14,7 @@ import {
   applyVerifiedReceipt,
   type ReceiptRow,
 } from "./amazon-subscriptions";
-import { notifyStoreSubscriptionEnded } from "./payments";
+import { deliverOutboxMail } from "./mail";
 
 const DAY = 86_400_000;
 
@@ -70,13 +70,8 @@ export async function syncAmazonReceipts(options: SyncOptions): Promise<SyncResu
     const outcome = await options.verify(row);
     if (!outcome.ok) {
       if (outcome.code === "canceled") {
-        applyCanceledReceipt({ userId: row.user_id, receiptId: row.receipt_id });
-        await notifyStoreSubscriptionEnded({
-          userId: row.user_id,
-          store: "amazon",
-          subscriptionKey: `amazon:${row.receipt_id}`,
-          periodEnd: row.renewal_date ?? row.cancel_date,
-        });
+        const outboxId = applyCanceledReceipt({ userId: row.user_id, receiptId: row.receipt_id });
+        await deliverOutboxMail(outboxId, 1);
         result.canceled += 1;
         continue;
       }
@@ -85,20 +80,15 @@ export async function syncAmazonReceipts(options: SyncOptions): Promise<SyncResu
     }
 
     const state = receiptState(outcome.receipt, now);
-    applyVerifiedReceipt({
+    const outboxId = applyVerifiedReceipt({
       userId: row.user_id,
       appUserId: row.app_user_id,
       receipt: outcome.receipt,
       state,
       rawResponse: null,
     });
+    await deliverOutboxMail(outboxId, 1);
     if (state.status === "canceled") {
-      await notifyStoreSubscriptionEnded({
-        userId: row.user_id,
-        store: "amazon",
-        subscriptionKey: `amazon:${row.receipt_id}`,
-        periodEnd: state.currentPeriodEnd,
-      });
       result.canceled += 1;
     } else {
       result.updated += 1;

@@ -410,6 +410,7 @@ const paid = await sendEvent({
     object: {
       id: `in_test_${runId}`,
       customer: cusA,
+      subscription: subA,
       lines: { data: [{ period: { end: periodEnd + 86_400 } }] },
     },
   },

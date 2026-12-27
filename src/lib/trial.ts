@@ -36,6 +36,7 @@ const PAYMENT_EVENT_TYPES = [
 
 const PAYMENT_EVENT_SQL = `SELECT 1 AS paid FROM subscription_events
    WHERE user_id = ? AND event_type IN (${PAYMENT_EVENT_TYPES.map(() => "?").join(", ")})
+     AND (processed_at IS NOT NULL OR processing_state = 'legacy')
    LIMIT 1`;
 
 export type TrialRejection =
@@ -147,7 +148,8 @@ export async function startTrial(input: TrialStartInput): Promise<TrialStartOutc
 
   run(
     `UPDATE subscriptions
-     SET trial_started_at = ?, trial_ends_at = ?, trial_used_at = ?, trial_source = ?, updated_at = ?
+     SET trial_started_at = ?, trial_ends_at = ?, trial_used_at = ?, trial_source = ?,
+         state_version = state_version + 1, updated_at = ?
      WHERE user_id = ?`,
     startedAt,
     endsAt,

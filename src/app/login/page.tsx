@@ -5,7 +5,7 @@ import { LoginForm } from "@/components/auth-forms";
 import { LogoMark } from "@/components/logo";
 import { Alert } from "@/components/ui";
 import { getI18n } from "@/i18n";
-import { getSessionUser } from "@/lib/session";
+import { getSessionActor, isMfaPending, isStaff } from "@/lib/session";
 
 export const metadata: Metadata = { title: "Anmelden" };
 
@@ -21,11 +21,15 @@ export default async function LoginPage({
   }>;
 }) {
   const { t } = await getI18n();
-  const user = await getSessionUser();
+  const user = await getSessionActor();
   const params = await searchParams;
   const next = params.next && params.next.startsWith("/") ? params.next : undefined;
 
-  if (user) redirect(next ?? "/dashboard");
+  if (user && isMfaPending(user)) {
+    if (isStaff(user.role) || user.mfaEnrolled) redirect("/admin/login?step=mfa");
+  } else if (user) {
+    redirect(next ?? "/dashboard");
+  }
 
   return (
     <div className="shell flex min-h-[70vh] items-center justify-center py-12">

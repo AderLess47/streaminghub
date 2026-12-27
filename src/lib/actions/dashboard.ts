@@ -2,9 +2,9 @@
 
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
-import { hashPassword, randomToken, verifyPassword } from "@/lib/auth";
+import { hashPasswordAsync, randomToken, verifyPasswordAsync } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
-import { get, nowIso, run } from "@/lib/db";
+import { get, nowIso, run, transaction } from "@/lib/db";
 import { getEntitlements } from "@/lib/entitlements";
 import { env } from "@/lib/env";
 import {
@@ -18,7 +18,6 @@ import { declineRetentionOffer, retentionOffer } from "@/lib/retention";
 import {
   currentSessionTokenHash,
   invalidateUserSessions,
-  SESSION_COOKIE,
   requireUser,
 } from "@/lib/session";
 import {
@@ -131,22 +130,50 @@ export async function changePasswordAction(
   }
 
   const row = get<{ password_hash: string }>(`SELECT password_hash FROM users WHERE id = ?`, user.id);
-  if (!row || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {
+  if (!row || !(await verifyPasswordAsync(parsed.data.currentPassword, row.password_hash))) {
     return {
       ok: false,
       message: "Das aktuelle Passwort ist falsch.",
       fieldErrors: { currentPassword: "Das aktuelle Passwort ist falsch." },
     };
   }
-
-  run(
-    `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`,
-    hashPassword(parsed.data.newPassword),
-    nowIso(),
-    user.id,
-  );
+  const verifiedHash = row.password_hash;
+  const newHash = await hashPasswordAsync(parsed.data.newPassword);
   const current = await currentSessionTokenHash();
-  invalidateUserSessions(user.id, current ?? undefined);
+
+  const changed = transaction(() => {
+    const updated = run(
+      `UPDATE users SET password_hash = ?, credential_version = credential_version + 1, updated_at = ?
+       WHERE id = ? AND password_hash = ?`,
+      newHash,
+      nowIso(),
+      user.id,
+      verifiedHash,
+    );
+    if (Number(updated.changes ?? 0) !== 1) return false;
+    const version = get<{ credential_version: number }>(
+      `SELECT credential_version FROM users WHERE id = ?`,
+      user.id,
+    )?.credential_version;
+    if (current) {
+      run(`DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`, user.id, current);
+      run(
+        `UPDATE sessions SET auth_version = ? WHERE token_hash = ?`,
+        Number(version ?? 0),
+        current,
+      );
+    } else {
+      run(`DELETE FROM sessions WHERE user_id = ?`, user.id);
+    }
+    return true;
+  });
+  if (!changed) {
+    return {
+      ok: false,
+      message: "Das Passwort wurde inzwischen geändert. Bitte melde dich erneut an.",
+      fieldErrors: { currentPassword: "Das Passwort wurde inzwischen geändert." },
+    };
+  }
   logAudit({ action: "account.password_changed", actorId: user.id, actorEmail: user.email });
   return { ok: true, message: "Passwort geändert. Andere Sitzungen wurden abgemeldet." };
 }
@@ -294,7 +321,7 @@ export async function dataRequestAction(
   }
 
   const row = get<{ password_hash: string }>(`SELECT password_hash FROM users WHERE id = ?`, user.id);
-  if (!row || !verifyPassword(parsed.data.password, row.password_hash)) {
+  if (!row || !(await verifyPasswordAsync(parsed.data.password, row.password_hash))) {
     return { ok: false, message: "Das Passwort ist falsch.", fieldErrors: { password: "Das Passwort ist falsch." } };
   }
 
@@ -352,10 +379,4 @@ export async function cancelSubscriptionAction(
   });
   revalidatePath("/dashboard/subscription");
   return { ok: result.ok, message: result.message };
-}
-
-export async function dashboardBootstrapCheck() {
-  // Keeps session cookie helpers imported in this module's server context.
-  const store = await cookies();
-  return Boolean(store.get(SESSION_COOKIE));
 }

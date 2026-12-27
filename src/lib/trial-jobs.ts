@@ -93,7 +93,8 @@ export async function runTrialJobs(input: TrialJobInput = {}): Promise<TrialJobS
     if (!dryRun) {
       run(
         `UPDATE subscriptions
-         SET trial_ended_at = ?, trial_converted_at = COALESCE(trial_converted_at, ?), updated_at = ?
+         SET trial_ended_at = ?, trial_converted_at = COALESCE(trial_converted_at, ?),
+             state_version = state_version + 1, updated_at = ?
          WHERE user_id = ? AND trial_ended_at IS NULL`,
         nowDate,
         paid ? nowDate : null,
@@ -154,7 +155,8 @@ export async function runTrialJobs(input: TrialJobInput = {}): Promise<TrialJobS
       // Vor dem Versand markieren: Die Mail liegt danach im Outbox-Protokoll,
       // ein Providerfehler wird dort erneut versucht statt doppelt zu mailen.
       run(
-        `UPDATE subscriptions SET trial_reminder_sent_at = ?, updated_at = ?
+        `UPDATE subscriptions SET trial_reminder_sent_at = ?, state_version = state_version + 1,
+           updated_at = ?
          WHERE user_id = ? AND trial_reminder_sent_at IS NULL`,
         nowDate,
         nowDate,

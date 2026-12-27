@@ -12,7 +12,7 @@ export type MailKind =
   | "subscription"
   | "system";
 
-type QueuedMail = {
+export type QueuedMail = {
   to: string;
   subject: string;
   text: string;
@@ -23,8 +23,30 @@ export type DeliveryResult = {
   delivered: boolean;
   queued: boolean;
   id: string;
-  reason: "email_not_configured" | "provider_error" | "network_error" | "suppressed" | null;
+  reason:
+    | "email_not_configured"
+    | "provider_error"
+    | "network_error"
+    | "suppressed"
+    | "canceled"
+    | "in_progress"
+    | null;
 };
+
+/** Harte Obergrenze automatischer Zustellversuche (auch Recovery-Job). */
+export const OUTBOX_MAX_TOTAL_ATTEMPTS = 6;
+/** Lease für einen laufenden Zustellversuch gegen parallele Doppelzustellung. */
+export const OUTBOX_DELIVERY_LEASE_MS = 30_000;
+/** Zeitliche Staffelung automatischer Mailwiederholungen (R3). */
+export const OUTBOX_RETRY_BASE_DELAY_MS = 30_000;
+export const OUTBOX_RETRY_MAX_DELAY_MS = 3_600_000;
+
+function outboxRetryDelayMs(attempts: number) {
+  return Math.min(
+    OUTBOX_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, attempts - 1),
+    OUTBOX_RETRY_MAX_DELAY_MS,
+  );
+}
 
 type OutboxRow = {
   id: string;
@@ -33,6 +55,8 @@ type OutboxRow = {
   body_text: string;
   kind: string;
   status: string;
+  attempts: number;
+  delivery_expires_at: string | null;
 };
 
 const MAX_ATTEMPTS = 2;
@@ -53,72 +77,238 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /* --------------------------------- sending -------------------------------- */
 
-export async function sendMail(mail: QueuedMail): Promise<DeliveryResult> {
+/**
+ * Schreibt einen Mailauftrag nur in die Outbox (keine Netzwerkaufrufe).
+ * Innerhalb einer Datenbanktransaktion nutzbar, damit fachliche Änderung,
+ * Outbox-Auftrag und Ereignisabschluss gemeinsam committet oder verworfen
+ * werden. `dedupeKey` verhindert doppelte Aufträge über den Unique-Index.
+ */
+export function enqueueMailSync(
+  mail: QueuedMail,
+  options: { dedupeKey?: string | null; correlationId?: string | null } = {},
+): { id: string; inserted: boolean } {
   const id = randomToken(9);
-  run(
-    `INSERT INTO outbox_emails (id, to_email, subject, body_text, kind, status, created_at)
-     VALUES (?, ?, ?, ?, ?, 'queued', ?)`,
+  const dedupeKey = options.dedupeKey ?? null;
+  if (dedupeKey) {
+    const existing = get<{ id: string }>(
+      `SELECT id FROM outbox_emails WHERE dedupe_key = ?`,
+      dedupeKey,
+    );
+    if (existing) return { id: existing.id, inserted: false };
+  }
+  const inserted = run(
+    `INSERT OR IGNORE INTO outbox_emails
+       (id, to_email, subject, body_text, kind, status, created_at, dedupe_key, correlation_id)
+     VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
     id,
     mail.to,
     mail.subject,
     mail.text,
     mail.kind,
     nowIso(),
+    dedupeKey,
+    options.correlationId ?? null,
   );
+  if (Number(inserted.changes ?? 0) === 1) return { id, inserted: true };
+  if (dedupeKey) {
+    const existing = get<{ id: string }>(
+      `SELECT id FROM outbox_emails WHERE dedupe_key = ?`,
+      dedupeKey,
+    );
+    if (existing) return { id: existing.id, inserted: false };
+  }
+  return { id, inserted: false };
+}
 
+/** Zustellung eines bereits persistierten Outbox-Auftrags (außerhalb von DB-Transaktionen). */
+export async function deliverOutboxMail(
+  id: string | null | undefined,
+  maxAttempts = MAX_ATTEMPTS,
+  options: { now?: number } = {},
+): Promise<DeliveryResult> {
+  if (!id) return { delivered: false, queued: false, id: "", reason: "provider_error" };
   if (!isEmailConfigured()) {
     return { delivered: false, queued: true, id, reason: "email_not_configured" };
   }
+  return deliver(id, maxAttempts, false, options.now ?? Date.now());
+}
 
-  return deliver(id);
+/**
+ * Macht einen noch nicht gesendeten Auftrag ungültig (z. B. wenn ein
+ * widersprüchliches Zahlungsereignis den Zahlungserfolg nachweist). Bereits
+ * gesendete Mails können nicht zurückgeholt werden; der Aufruf ändert nur
+ * queued/failed-Zeilen und liefert die Zahl der geänderten Aufträge.
+ */
+export function cancelOutboxMailByDedupeKey(dedupeKey: string, reason: string): number {
+  const result = run(
+    `UPDATE outbox_emails
+     SET status = 'canceled', error = ?, delivery_owner = NULL, delivery_expires_at = NULL,
+         next_attempt_at = NULL, last_attempt_at = COALESCE(last_attempt_at, ?)
+     WHERE dedupe_key = ? AND status IN ('queued', 'failed')`,
+    reason.slice(0, 500),
+    nowIso(),
+    dedupeKey,
+  );
+  return Number(result.changes ?? 0);
+}
+
+export async function sendMail(
+  mail: QueuedMail,
+  options: { maxAttempts?: number } = {},
+): Promise<DeliveryResult> {
+  const row = enqueueMailSync(mail);
+  if (!isEmailConfigured()) {
+    return { delivered: false, queued: true, id: row.id, reason: "email_not_configured" };
+  }
+  return deliver(row.id, options.maxAttempts);
 }
 
 /** Re-attempt delivery of an outbox entry (admin action). */
 export async function resendMail(id: string): Promise<DeliveryResult> {
-  const row = get<OutboxRow>(`SELECT id, status FROM outbox_emails WHERE id = ?`, id);
-  if (!row) return { delivered: false, queued: false, id, reason: "provider_error" };
-  if (!isEmailConfigured()) {
-    return { delivered: false, queued: true, id, reason: "email_not_configured" };
-  }
-
-  run(`UPDATE outbox_emails SET status = 'queued', error = NULL WHERE id = ?`, id);
-  return deliver(id);
-}
-
-async function deliver(id: string): Promise<DeliveryResult> {
-  const row = get<OutboxRow>(
-    `SELECT id, to_email, subject, body_text, kind, status FROM outbox_emails WHERE id = ?`,
+  // R4/R3-03: Kein blindes Zurücksetzen auf queued und kein Entfernen eines
+  // fremden Lease-Besitzers. Der Status wird unmittelbar vor dem Versand
+  // geprüft; die eigentliche Übernahme erfolgt atomar im Claim von deliver().
+  const row = get<{
+    id: string;
+    status: string;
+    delivery_expires_at: string | null;
+  }>(
+    `SELECT id, status, delivery_expires_at FROM outbox_emails WHERE id = ?`,
     id,
   );
   if (!row) return { delivered: false, queued: false, id, reason: "provider_error" };
   if (row.status === "sent") return { delivered: true, queued: false, id, reason: null };
+  if (row.status === "canceled" || row.status === "suppressed") {
+    return { delivered: false, queued: false, id, reason: "canceled" };
+  }
+  if (row.status !== "queued" && row.status !== "failed") {
+    return { delivered: false, queued: false, id, reason: "canceled" };
+  }
+  if (row.delivery_expires_at && Date.parse(row.delivery_expires_at) > Date.now()) {
+    return { delivered: false, queued: true, id, reason: "in_progress" };
+  }
+  if (!isEmailConfigured()) {
+    return { delivered: false, queued: true, id, reason: "email_not_configured" };
+  }
+
+  // deliver() prüft Status und Lease erneut atomar beim Claim und übernimmt
+  // nur queued/failed ohne aktive Lease. force=1 erlaubt die manuelle
+  // Wiederholung auch nach dem automatischen Versuchslimit.
+  return deliver(id, MAX_ATTEMPTS, true);
+}
+
+async function deliver(
+  id: string,
+  maxAttempts = MAX_ATTEMPTS,
+  force = false,
+  nowMs = Date.now(),
+): Promise<DeliveryResult> {
+  const row = get<OutboxRow>(
+    `SELECT id, to_email, subject, body_text, kind, status, attempts, delivery_expires_at
+     FROM outbox_emails WHERE id = ?`,
+    id,
+  );
+  if (!row) return { delivered: false, queued: false, id, reason: "provider_error" };
+  if (row.status === "sent") return { delivered: true, queued: false, id, reason: null };
+  if (row.status === "canceled" || row.status === "suppressed") {
+    return { delivered: false, queued: false, id, reason: "canceled" };
+  }
+
+  // Exklusive Zustell-Lease: Ein paralleler Recovery-Lauf oder Webhook darf
+  // dieselbe Mail nicht gleichzeitig senden. Abgelaufene Leases sind nach
+  // einem Prozessabbruch wieder übernehmbar; attempts begrenzt Wiederholungen.
+  const now = nowMs;
+  const nowText = new Date(now).toISOString();
+  const owner = randomToken(12);
+  const lease = new Date(now + OUTBOX_DELIVERY_LEASE_MS).toISOString();
+  const currentResult = (): DeliveryResult => {
+    const current = get<{ status: string }>(`SELECT status FROM outbox_emails WHERE id = ?`, id);
+    if (current?.status === "sent") return { delivered: true, queued: false, id, reason: null };
+    if (current?.status === "canceled" || current?.status === "suppressed") {
+      return { delivered: false, queued: false, id, reason: "canceled" };
+    }
+    return { delivered: false, queued: true, id, reason: "in_progress" };
+  };
+  const claim = run(
+    `UPDATE outbox_emails
+     SET delivery_owner = ?, delivery_expires_at = ?
+     WHERE id = ? AND status IN ('queued', 'failed')
+       AND (? = 1 OR attempts < ?)
+       AND (delivery_expires_at IS NULL OR delivery_expires_at <= ?)`,
+    owner,
+    lease,
+    id,
+    force ? 1 : 0,
+    OUTBOX_MAX_TOTAL_ATTEMPTS,
+    nowText,
+  );
+  if (Number(claim.changes ?? 0) !== 1) {
+    const current = get<{
+      status: string;
+      delivery_expires_at: string | null;
+      attempts: number;
+    }>(
+      `SELECT status, delivery_expires_at, attempts FROM outbox_emails WHERE id = ?`,
+      id,
+    );
+    if (current?.status === "sent") return { delivered: true, queued: false, id, reason: null };
+    if (current?.status === "canceled" || current?.status === "suppressed") {
+      return { delivered: false, queued: false, id, reason: "canceled" };
+    }
+    if (
+      current &&
+      current.attempts >= OUTBOX_MAX_TOTAL_ATTEMPTS &&
+      (current.delivery_expires_at === null || current.delivery_expires_at <= nowText)
+    ) {
+      run(
+        `UPDATE outbox_emails SET status = 'failed', error = ?, delivery_owner = NULL,
+             delivery_expires_at = NULL, next_attempt_at = NULL
+         WHERE id = ? AND status IN ('queued', 'failed') AND attempts >= ?
+           AND (delivery_expires_at IS NULL OR delivery_expires_at <= ?)`,
+        `Maximale Zustellversuche (${OUTBOX_MAX_TOTAL_ATTEMPTS}) erreicht.`,
+        id,
+        OUTBOX_MAX_TOTAL_ATTEMPTS,
+        nowText,
+      );
+    }
+    return { delivered: false, queued: true, id, reason: "in_progress" };
+  }
 
   const suppressed = get<{ reason: string }>(
     `SELECT reason FROM email_suppressions WHERE email = ?`,
     row.to_email.toLowerCase(),
   );
   if (suppressed) {
-    run(
+    const marked = run(
       `UPDATE outbox_emails
-       SET status = 'suppressed', provider_status = 'suppressed', error = ?, last_attempt_at = ?
-       WHERE id = ?`,
+       SET status = 'suppressed', provider_status = 'suppressed', error = ?, last_attempt_at = ?,
+           delivery_owner = NULL, delivery_expires_at = NULL, next_attempt_at = NULL
+       WHERE id = ? AND delivery_owner = ? AND status IN ('queued', 'failed')`,
       `Adresse gesperrt (${suppressed.reason}) – kein Versand an Hard-Bounces oder Beschwerden.`,
       nowIso(),
       id,
+      owner,
     );
+    if (Number(marked.changes ?? 0) !== 1) return currentResult();
     return { delivered: false, queued: false, id, reason: "suppressed" };
   }
 
   const html = renderHtml(row.body_text);
   let lastError = "Unbekannter Fehler";
 
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  const attempts = Math.min(Math.max(maxAttempts, 1), MAX_ATTEMPTS);
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     const attemptedAt = nowIso();
-    run(
-      `UPDATE outbox_emails SET attempts = attempts + 1, last_attempt_at = ? WHERE id = ?`,
+    const attemptClaim = run(
+      `UPDATE outbox_emails SET attempts = attempts + 1, last_attempt_at = ?
+       WHERE id = ? AND delivery_owner = ? AND status IN ('queued', 'failed')
+         AND (delivery_expires_at IS NULL OR delivery_expires_at > ?)`,
       attemptedAt,
       id,
+      owner,
+      nowText,
     );
+    if (Number(attemptClaim.changes ?? 0) !== 1) return currentResult();
 
     try {
       const response = await fetch(`${env.email.apiBase}/emails`, {
@@ -154,16 +344,19 @@ async function deliver(id: string): Promise<DeliveryResult> {
         } catch {
           /* provider accepted the mail but returned no JSON id */
         }
-        run(
+        const completed = run(
           `UPDATE outbox_emails
            SET status = 'sent', provider_status = 'sent', provider_id = ?, error = NULL,
-               sent_at = ?, last_attempt_at = ?
-           WHERE id = ?`,
+               sent_at = ?, last_attempt_at = ?, delivery_owner = NULL, delivery_expires_at = NULL,
+               next_attempt_at = NULL
+           WHERE id = ? AND delivery_owner = ? AND status IN ('queued', 'failed')`,
           providerId,
           nowIso(),
           attemptedAt,
           id,
+          owner,
         );
+        if (Number(completed.changes ?? 0) !== 1) return currentResult();
         return { delivered: true, queued: false, id, reason: null };
       }
     } catch (error) {
@@ -176,12 +369,21 @@ async function deliver(id: string): Promise<DeliveryResult> {
     if (attempt < MAX_ATTEMPTS) await sleep(RETRY_DELAY_MS * attempt);
   }
 
-  run(
-    `UPDATE outbox_emails SET status = 'failed', error = ?, last_attempt_at = ? WHERE id = ?`,
+  const currentAttempts =
+    get<{ attempts: number }>(`SELECT attempts FROM outbox_emails WHERE id = ?`, id)?.attempts ?? 1;
+  const nextAttemptAt = new Date(now + outboxRetryDelayMs(currentAttempts)).toISOString();
+  const failedUpdate = run(
+    `UPDATE outbox_emails
+     SET status = 'failed', error = ?, last_attempt_at = ?, delivery_owner = NULL,
+         delivery_expires_at = NULL, next_attempt_at = ?
+     WHERE id = ? AND delivery_owner = ? AND status IN ('queued', 'failed')`,
     lastError.slice(0, 500),
     nowIso(),
+    nextAttemptAt,
     id,
+    owner,
   );
+  if (Number(failedUpdate.changes ?? 0) !== 1) return currentResult();
   return {
     delivered: false,
     queued: true,

@@ -8,7 +8,10 @@ import { getEntitlements } from "./entitlements";
 import {
   effectiveStatus,
   ensureSubscription,
+  eventWatermark,
   getSubscription,
+  markSubscriptionWatermark,
+  queueStoreSubscriptionEndedTx,
   type SubscriptionStatus,
 } from "./payments";
 import type { AmazonReceipt, SubscriptionState } from "./amazon-iap";
@@ -146,9 +149,9 @@ export function applyVerifiedReceipt(params: {
   receipt: AmazonReceipt;
   state: SubscriptionState;
   rawResponse: string | null;
-}) {
+}): string | null {
   const { receipt, state } = params;
-  transaction(() => {
+  return transaction(() => {
     ensureSubscription(params.userId);
     saveReceipt({
       userId: params.userId,
@@ -160,7 +163,7 @@ export function applyVerifiedReceipt(params: {
     run(
       `UPDATE subscriptions SET plan = 'premium', status = ?, channel = 'amazon', provider = 'amazon',
          provider_customer_id = ?, provider_subscription_id = ?, current_period_end = ?,
-         cancel_at_period_end = ?, updated_at = ?
+         cancel_at_period_end = ?, state_version = state_version + 1, updated_at = ?
        WHERE user_id = ?`,
       state.status,
       params.appUserId,
@@ -176,13 +179,29 @@ export function applyVerifiedReceipt(params: {
       `amazon:receipt:${receipt.receiptId}`,
       { productId: receipt.productId, termSku: receipt.termSku, cancelAtPeriodEnd: state.cancelAtPeriodEnd },
     );
+    markSubscriptionWatermark(params.userId, eventWatermark());
+    if (state.status === "canceled") {
+      return queueStoreSubscriptionEndedTx({
+        userId: params.userId,
+        store: "amazon",
+        subscriptionKey: `amazon:${receipt.receiptId}`,
+        periodEnd: state.currentPeriodEnd,
+        correlationId: `amazon:receipt:${receipt.receiptId}`,
+      }).outboxId;
+    }
+    return null;
   });
 }
 
 /** RVS answered 410: the receipt is no longer valid, so premium ends now. */
-export function applyCanceledReceipt(params: { userId: string; receiptId: string }) {
-  transaction(() => {
+export function applyCanceledReceipt(params: { userId: string; receiptId: string }): string | null {
+  return transaction(() => {
     const at = nowIso();
+    const row = get<Pick<ReceiptRow, "renewal_date" | "cancel_date">>(
+      `SELECT renewal_date, cancel_date FROM iap_receipts
+       WHERE provider = 'amazon' AND receipt_id = ?`,
+      params.receiptId,
+    );
     run(
       `UPDATE iap_receipts SET status = 'canceled', verified_at = ?
        WHERE provider = 'amazon' AND receipt_id = ?`,
@@ -193,7 +212,8 @@ export function applyCanceledReceipt(params: { userId: string; receiptId: string
     if (subscription && subscription.channel === "amazon") {
       run(
         `UPDATE subscriptions SET status = 'canceled', cancel_at_period_end = 0,
-           current_period_end = COALESCE(current_period_end, ?), updated_at = ?
+           current_period_end = COALESCE(current_period_end, ?),
+           state_version = state_version + 1, updated_at = ?
          WHERE user_id = ?`,
         at,
         at,
@@ -203,6 +223,14 @@ export function applyCanceledReceipt(params: { userId: string; receiptId: string
     recordEvent(params.userId, "amazon.receipt.canceled", `amazon:receipt:${params.receiptId}`, {
       reason: "rvs_410",
     });
+    markSubscriptionWatermark(params.userId, eventWatermark());
+    return queueStoreSubscriptionEndedTx({
+      userId: params.userId,
+      store: "amazon",
+      subscriptionKey: `amazon:${params.receiptId}`,
+      periodEnd: row?.renewal_date ?? row?.cancel_date ?? subscription?.current_period_end ?? null,
+      correlationId: `amazon:receipt:${params.receiptId}`,
+    }).outboxId;
   });
 }
 

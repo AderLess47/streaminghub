@@ -8,7 +8,7 @@ import {
 } from "@/lib/amazon-subscriptions";
 import { authenticateDevice } from "@/lib/device-auth";
 import { env, isAmazonIapConfigured } from "@/lib/env";
-import { notifyStoreSubscriptionEnded } from "@/lib/payments";
+import { deliverOutboxMail } from "@/lib/mail";
 import { rateLimit, rateLimitKey } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
@@ -42,13 +42,8 @@ export async function POST(request: Request) {
 
   if (!result.ok) {
     if (result.code === "canceled") {
-      applyCanceledReceipt({ userId: auth.userId, receiptId: row.receipt_id });
-      await notifyStoreSubscriptionEnded({
-        userId: auth.userId,
-        store: "amazon",
-        subscriptionKey: `amazon:${row.receipt_id}`,
-        periodEnd: row.renewal_date ?? row.cancel_date,
-      });
+      const outboxId = applyCanceledReceipt({ userId: auth.userId, receiptId: row.receipt_id });
+      await deliverOutboxMail(outboxId, 1);
       return json({ ok: true, subscription: subscriptionView(auth.userId) });
     }
     if (result.code === "misconfigured") {
@@ -67,21 +62,14 @@ export async function POST(request: Request) {
   }
 
   const state = receiptState(result.receipt);
-  applyVerifiedReceipt({
+  const outboxId = applyVerifiedReceipt({
     userId: auth.userId,
     appUserId: row.app_user_id,
     receipt: result.receipt,
     state,
     rawResponse: null,
   });
-  if (state.status === "canceled") {
-    await notifyStoreSubscriptionEnded({
-      userId: auth.userId,
-      store: "amazon",
-      subscriptionKey: `amazon:${row.receipt_id}`,
-      periodEnd: state.currentPeriodEnd,
-    });
-  }
+  await deliverOutboxMail(outboxId, 1);
 
   return json({ ok: true, subscription: subscriptionView(auth.userId) });
 }

@@ -578,9 +578,29 @@ fly releases -a streaminghub-org
 fly deploy --image <image-der-vorherigen-version> -a streaminghub-org
 ```
 
-Die Datenbank bleibt dabei unverändert; additive Spalten stören die alte
-Version nicht. Nur wenn eine Migration Daten umgeschrieben hätte, wäre ein
-Backup-Restore nötig – bei den bisherigen Änderungen ist das nicht der Fall.
+Die Datenbank bleibt beim reinen Image-Rollback unverändert; additive Spalten
+stören die alte Version nicht. Nur wenn eine Migration Daten umgeschrieben
+hätte, wäre ein Backup-Restore nötig.
+
+**Rückfall über die WP-01-Zahlungsmigration (`wp01_payment_events_v1` + `v2`):**
+Die Migration ergänzt `subscription_events.processing_state`, `claim_owner`,
+`claim_expires_at`, `event_created`, `processing_attempts`, `last_error`,
+`reconciliation_note`, `legacy_processed_at`, `subscriptions.state_version`,
+`subscription_invoice_states` sowie die Outbox-Spalten additiv. Abschluss eines
+Altvorgangs ist ausschließlich die vom Altcode zuletzt gesetzte
+Benutzerzuordnung (`user_id IS NOT NULL`), nicht die Ereignis-ID und nicht ein
+automatisch gesetztes `processed_at`. R1-Zeilen mit `legacy` und `user_id NULL`
+werden zu `ambiguous` (altes `processed_at` bleibt in `legacy_processed_at`
+erhalten), offene R1-Vorgänge ohne `event_created` werden bei Recovery sichtbar
+als `ambiguous` markiert. Der frühere `main`-Code (`0dda972`) kann das migrierte
+Schema lesen und schreibt neue Ereignisse wieder mit dem Default `legacy`;
+beim nächsten R2-Start werden Altcode-Zeilen ohne Zuordnung erneut als
+`ambiguous` sichtbar. Für einen Rückfall müssen alle neuen Zahlungsprozesse
+gestoppt sein (Schreibpause), damit kein `processing`-Claim und kein laufender
+Outbox-Auftrag zurückbleibt; mehrdeutige Ereignisse sind vorher fachlich
+abzustimmen. Eine pauschale erneute Zustellung offener Ereignisse unter
+Altcode ist keine Abhilfe. Verbindliche Schritte und Abnahmekriterien stehen in
+`WP01_R2_MIGRATION_ROLLBACK.md`.
 
 ### 12.6 Was der Deploy nicht erledigt
 
@@ -631,3 +651,108 @@ Schritt nach einem Deploy.
 Das Prüf-Konto sieht dieselben Daten wie ein Support-Mitarbeiter. Es sollte
 deshalb nicht für den Alltag genutzt und bei Personalwechsel gelöscht werden
 (Aktionen im Sicherheitsprotokoll bleiben erhalten).
+
+### 12.8 Wartungsmodus, Kundensuche und Abonnementstatus (WP-01)
+
+**Wartungsmodus (`MAINTENANCE_MODE=1`):** Der Zugangsvertrag ist zentral in
+`src/lib/maintenance-paths.ts` definiert und wird sowohl im Root-Layout
+(Server) als auch von `MaintenanceGuard` (Client-Navigation innerhalb einer
+bereits geladenen App) verwendet. Bei jeder Client-Navigation prüft der Guard
+für nicht freigestellte Pfade den aktuellen Wartungszustand über
+`GET /api/maintenance/status` (Antwort `{ "active": boolean }`, `no-store`;
+Personal mit vollständiger Sitzung erhält `false`, ausstehende MFA-Sitzungen
+werden wie Gäste behandelt) und zeigt bis zur Antwort keinen Inhalt. Schlägt
+der Abruf fehl, gelten öffentliche Seiten als gesperrt (fail closed), während
+freigestellte Wege erreichbar bleiben. So wirken Aktivierung und Deaktivierung
+auch ohne Neuladen in einer offenen App. Gesperrt sind öffentliche Marketing- und
+Informationsseiten (`/`, `/premium`, `/contact`, …). Erreichbar bleiben:
+`/admin` (inklusive Login und MFA), `/status`, `/api` (inklusive Webhooks),
+`/_next`, `/app.apk`, `/dashboard`, `/login`, `/register`, `/forgot-password`,
+`/reset-password`, `/activate` sowie die Rechtsseiten `/widerruf`,
+`/kuendigung`, `/withdrawal`, `/privacy`, `/terms`, `/imprint`,
+`/barrierefreiheit`, `/subscription-terms` und `/account-deletion`. Personal
+(`support`/`admin`) mit vollständiger Sitzung ist nie gesperrt; ausstehende
+MFA-Sitzungen werden wie Gäste behandelt und erreichen nur die freigestellten
+Wege. `/adminx` oder `/statusfoo` gelten nicht als freigestellt (Präfixe
+matchen nur exakt oder mit `/`).
+
+**Kundensuche (`/admin/customers`):** Filterung, gefilterte Gesamtzahl,
+Sortierung (`created_at DESC, id DESC`) und Blätterung laufen vollständig auf
+dem Server (`src/lib/admin-customers.ts`). Das Suchformular ist ein GET ohne
+`page`, daher beginnt ein Filterwechsel auf Seite 1; Zurücksetzen entfernt
+`q`. `%`, `_` und `\` werden im Suchbegriff maskiert (`ESCAPE '\'`).
+
+**Abonnementstatus (`/admin/subscriptions`):** `support` und `admin` dürfen den
+Status manuell setzen (Rollenmatrix in `/admin/roles`, `docs/DEPLOYMENT.md`
+12.7). Bei Status `active` ohne gültige laufende Periode (fehlend, abgelaufen
+oder unlesbar) gewährt die Aktion 30 Tage ab jetzt – ausdrücklich auch bei
+Apple-/Amazon-Store-Abos, weil `subscriptions.status` und
+`current_period_end` kanalübergreifend dieselbe Laufzeit-Wahrheit sind. Eine
+gültige Periode bleibt erhalten. Bestätigungsdialog und Erfolgsmeldung nennen
+die konkrete Wirkung (Gewährung mit Datum oder Erhalt der Periode); die
+Änderung setzt `event_watermark`, erhöht `state_version` und wird im
+Audit-Protokoll mit Kanal, Anbieter, `grantDays` und `grantedUntil` erfasst.
+**Offene fachliche Entscheidung (R2 8.3):** Die Rollenmatrix bestätigt das
+setzen des Status, nicht ausdrücklich eine kostenlose 30-Tage-Laufzeit für
+Store-Abos. Diese Unterscheidung ist hier dokumentiert; eine ausdrückliche
+fachliche Freigabe steht aus. Spätere Provider-Syncs können den manuellen
+Status wieder überschreiben; die 30-Tage-Regel ist kanalunabhängig und wurde
+gegenüber R1 für unlesbare Perioden nicht weiter ausgedehnt.
+
+**Zahlungs-Wiederanlauf (`POST /api/internal/payment-recovery`):** Der
+Container-Entrypoint startet bei gesetztem `TRIAL_JOB_TOKEN` alle 60 s einen
+Hintergrundlauf (`PAYMENT_RECOVERY_INITIAL_DELAY_SECONDS`,
+`PAYMENT_RECOVERY_INTERVAL_SECONDS`), der `scripts/payment-recovery.mjs`
+containerintern gegen `/api/internal/payment-recovery` ruft. Manuell:
+`APP_URL=… TRIAL_JOB_TOKEN=… npm run payments:recover` (optional
+`INTERNAL_APP_URL`). Der Lauf gibt verwaiste Claims nach Lease-Ablauf frei,
+verarbeitet offene `pending`-Ereignisse mit gespeichertem `event_created` und
+stellt offene Zahlungs-/Systemmails über eine exklusive Delivery-Lease zu.
+Automatische Versuche sind begrenzt (`processing_attempts` max. 5,
+`outbox_emails.attempts` max. 6); danach bleibt der Zustand sichtbar
+`ambiguous`/`failed`. Keine unbegrenzte Wiederholung, keine doppelte
+Fachwirkung durch Claims und atomare Transaktionen.
+
+**Offene Checkout-Vorgänge (WP-01 R6):** Ein unklares Anbieterergebnis
+(5xx, 408/409/425/429, Idempotenzkonflikt, Timeout, Verbindungsabbruch oder
+unvollständige Antwort) bleibt am Vorgang gespeichert; derselbe
+Idempotenzschlüssel und dieselben Originalparameter werden bis zur
+Bestätigung von Nichterstellung oder Ablauf weiterverwendet. Die Recovery
+wählt fällige Vorgänge fair nach Fälligkeit und Alter, schützt sich mit
+einer getrennten Expiry-Lease (60 s) gegen überlappende Läufe und begrenzt
+den automatischen Wiederanlauf auf 5 Versuche mit Backoff (30 s bis max.
+1 h). Erschöpfte oder nach Ablauf des 23-Stunden-Schlüsselfensters nicht
+klärbare Vorgänge bleiben als `expiring` sichtbar (`auto_retry_exhausted=1`,
+`close_reason='provider_unresolved'`) und blockieren neue Sitzungen, statt
+still freigegeben zu werden; die Recovery-Ausgabe meldet sie in
+`checkoutAttemptsUnresolved`. Beim Upgrade von R5 werden offene Vorgänge
+ohne Sitzungs-ID konservativ als versucht und unbekannt markiert. Bereits in
+R5 als `failed`/`provider_error` abgeschlossene Zeilen werden nicht
+automatisch reaktiviert; ihr Anbieterzustand ist bei Bedarf extern
+abzustimmen (siehe WP-01 R6 Übergabe).
+
+**Checkout-Vorgänge (WP-01 R7):** Vor jedem externen Erstellungsaufruf wird
+atomar `provider_attempts` erhöht und `provider_result_unknown=1` gesetzt.
+Nur eine eindeutige Ablehnung des allerersten Versuchs darf den Vorgang als
+`failed` freigeben; jede spätere Ablehnung (auch 400/401/403) lässt einen
+möglichen früheren Erfolg offen und bleibt bis zur Klärung an denselben
+Schlüssel gebunden. Die additive Spalte `checkout_attempts.attempt_origin`
+unterscheidet ausdrücklich von R7 angelegte Zeilen (`r7`) von Altcode-Zeilen
+(`legacy`). Bei jedem Start werden offene `legacy`-Zeilen ohne Sitzungs-ID
+konservativ als versucht/unbekannt markiert, auch wenn der R6-Marker bereits
+gesetzt ist und R5-Code später auf demselben Schema neue Zeilen schrieb;
+R7-Zeilen, gültige Sitzungen und laufende Claims bleiben dabei unberührt.
+Historische `failed`-Zeilen werden nicht reaktiviert.
+
+Für Ablauf und Abschluss werden drei Zustände getrennt: bestätigt abgelaufen,
+bestätigt abgeschlossen und ungeklärt. Textmuster wie `Session is complete`
+sind nur ein Hinweis auf eine zusätzliche Status-/Identitätsprüfung per
+`GET /v1/checkout/sessions/<id>` (Sitzungs-ID, Konto zugeordnet, Status,
+Zahlungsstatus). Ein möglicher Abschluss blockiert als `expiring` mit
+`close_reason='provider_completed'` und `last_error`
+`session_completed_reconciliation_required` bzw.
+`session_completed_payment_pending`; er gibt weder frei noch aktiviert er ein
+Abo oder mailt. Erst ein vertrauenswürdiger Webhook oder Abgleich mit aktivem
+Abo schließt den Vorgang. Ein bestätigter Ablauf im Anbieterstatus erlaubt
+einen legitimen Neuversuch. Bei ausstehender Zahlung (`payment_status=unpaid`)
+schließt auch der Webhook-/Reconcile-Pfad den Vorgang nicht freigebend.

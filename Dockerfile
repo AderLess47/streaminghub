@@ -34,12 +34,14 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/backup-db.mjs ./scripts/backup-db.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/db-maintenance.mjs ./scripts/db-maintenance.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/contact-retention.mjs ./scripts/contact-retention.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/audit-retention.mjs ./scripts/audit-retention.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/staging-canary-assert.mjs ./scripts/staging-canary-assert.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/staging-canary-db-sweep.mjs ./scripts/staging-canary-db-sweep.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/public-html-cache-proxy.mjs ./scripts/public-html-cache-proxy.mjs
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/device-notice-smoke.mjs ./scripts/device-notice-smoke.mjs
+COPY --from=builder --chown=nextjs:nodejs /app/scripts/payment-recovery.mjs ./scripts/payment-recovery.mjs
 COPY --chown=nextjs:nodejs docker-entrypoint.sh ./docker-entrypoint.sh
 RUN chmod +x ./docker-entrypoint.sh
 USER nextjs

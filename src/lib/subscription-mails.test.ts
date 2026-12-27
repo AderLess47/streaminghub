@@ -41,7 +41,7 @@ function seedUser(id: string, customerId: string | null = null) {
       `sub-${id}`,
       id,
       customerId,
-      `stripe-${id}`,
+      `sub_${id.replace(/-/g, "_")}`,
       new Date(now + 30 * DAY).toISOString(),
       nowIso(),
       nowIso(),
@@ -83,7 +83,9 @@ test("stripe: expired, paid again, expired again, then deduplicated", async () =
 
   // Nachzahlung: nur die "wieder aktiv"-Mail, keine zweite Abschlussmail.
   await stripeEvent("evt_paid_1", "invoice.paid", {
+    id: "in_stripe_cycle",
     customer: "cus_cycle",
+    subscription: "sub_stripe_cycle",
     lines: { data: [{ period: { end: p1 } }] },
   });
   assert.equal(mailCount(), 2);

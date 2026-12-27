@@ -1,10 +1,10 @@
 import { apiError, clientIp, json, parseBody, tooManyRequests } from "@/lib/api";
 import { notificationEffect, verifyAppleNotification } from "@/lib/apple-iap";
 import { APPLE_ROOT_CA_G3 } from "@/lib/apple-root-ca";
-import { applyAppleNotification, getLatestAppleReceipt } from "@/lib/apple-subscriptions";
+import { applyAppleNotification } from "@/lib/apple-subscriptions";
 import { logAudit } from "@/lib/audit";
 import { env, isAppleIapConfigured } from "@/lib/env";
-import { notifyStoreSubscriptionEnded } from "@/lib/payments";
+import { deliverOutboxMail } from "@/lib/mail";
 import { rateLimit, rateLimitKey } from "@/lib/rate-limit";
 import { appleNotificationSchema } from "@/lib/validation";
 
@@ -85,46 +85,13 @@ export async function POST(request: Request) {
     },
   });
 
-  if (
-    outcome.handled &&
-    (outcome.status === "canceled" || outcome.status === "expired") &&
-    notification.notificationType === "EXPIRED"
-  ) {
-    const receipt = getLatestAppleReceipt(outcome.userId);
-    if (receipt) {
-      await notifyStoreSubscriptionEnded({
-        userId: outcome.userId,
-        store: "apple",
-        subscriptionKey: `apple:${receipt.receipt_id}`,
-        periodEnd:
-          notification.transaction.expiresDate === null
-            ? receipt.renewal_date
-            : new Date(notification.transaction.expiresDate).toISOString(),
-      });
-    }
+  // Der Outbox-Auftrag entstand atomar mit dem Statuswechsel; die Zustellung
+  // erfolgt hier außerhalb der Transaktion.
+  if (outcome.handled && outcome.outboxId) {
+    await deliverOutboxMail(outcome.outboxId, 1);
   }
 
-  // Eine Erstattung beendet Premium sofort; „ausgelaufen“ wäre dafür der
-  // falsche Text, deshalb eine eigene Mail mit dem Erstattungsgrund.
-  if (outcome.handled && outcome.status === "canceled" && notification.notificationType === "REFUND") {
-    const receipt = getLatestAppleReceipt(outcome.userId);
-    if (receipt) {
-      await notifyStoreSubscriptionEnded({
-        userId: outcome.userId,
-        store: "apple",
-        subscriptionKey: `apple:${receipt.receipt_id}`,
-        periodEnd:
-          notification.transaction.revocationDate === null
-            ? receipt.renewal_date
-            : new Date(notification.transaction.revocationDate).toISOString(),
-        coversPeriodEnd:
-          notification.transaction.expiresDate === null
-            ? receipt.renewal_date
-            : new Date(notification.transaction.expiresDate).toISOString(),
-        reason: "refunded",
-      });
-    }
-  }
-
-  return json({ ok: true, ...outcome });
+  const publicOutcome: Record<string, unknown> = { ...outcome };
+  delete publicOutcome.outboxId;
+  return json({ ok: true, ...publicOutcome });
 }

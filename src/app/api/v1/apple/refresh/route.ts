@@ -1,12 +1,8 @@
 import { apiError, json, tooManyRequests } from "@/lib/api";
-import {
-  appleSubscriptionView,
-  getLatestAppleReceipt,
-  refreshStoredAppleReceipt,
-} from "@/lib/apple-subscriptions";
+import { appleSubscriptionView, refreshStoredAppleReceipt } from "@/lib/apple-subscriptions";
 import { authenticateDevice } from "@/lib/device-auth";
 import { isAppleIapConfigured } from "@/lib/env";
-import { notifyStoreSubscriptionEnded } from "@/lib/payments";
+import { deliverOutboxMail } from "@/lib/mail";
 import { rateLimit, rateLimitKey } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
@@ -34,15 +30,7 @@ export async function POST(request: Request) {
   const limit = rateLimit(rateLimitKey("apple:refresh", auth.userId), 30, 600);
   if (!limit.allowed) return tooManyRequests(limit.retryAfterSeconds);
 
-  refreshStoredAppleReceipt(auth.userId);
-  const receipt = getLatestAppleReceipt(auth.userId);
-  if (receipt?.status === "expired") {
-    await notifyStoreSubscriptionEnded({
-      userId: auth.userId,
-      store: "apple",
-      subscriptionKey: `apple:${receipt.receipt_id}`,
-      periodEnd: receipt.renewal_date,
-    });
-  }
+  const outboxId = refreshStoredAppleReceipt(auth.userId);
+  if (outboxId) await deliverOutboxMail(outboxId, 1);
   return json({ ok: true, subscription: appleSubscriptionView(auth.userId) });
 }
