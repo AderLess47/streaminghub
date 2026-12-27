@@ -70,29 +70,31 @@ class AmazonPremiumBilling(context: Context) : PremiumBilling {
     }
 
     override suspend fun restore(sku: String): BillingOutcome {
-        // `true` fordert die vollständige Kaufhistorie an – das ist der Pfad für
-        // „Käufe wiederherstellen“, nicht der Inkremental-Update nach dem Start.
-        // Amazon liefert die Historie seitenweise; [ReceiptCollector] bricht nach
-        // einer festen Seitengrenze ab, statt den Nutzer warten zu lassen.
-        var response = requestPurchaseUpdates()
-            ?: return BillingOutcome.Failed(NO_ANSWER)
-        if (response.requestStatus?.name != STATUS_SUCCESSFUL) return BillingOutcome.Unavailable
-
+        // Die erste Anfrage setzt `reset = true` und liefert die vollständige
+        // Kaufhistorie; jede Folgeseite setzt `reset = false`. Amazon liefert die
+        // Historie seitenweise; [ReceiptCollector] bricht nach einer festen
+        // Seitengrenze ab, statt den Nutzer warten zu lassen.
         val collector = ReceiptCollector(sku)
-        var appUserId = response.userData?.userId.orEmpty()
-        while (collector.acceptMore(response.hasMore(), pageOf(response))) {
-            response = requestPurchaseUpdates() ?: return BillingOutcome.Failed(NO_ANSWER)
-            if (response.requestStatus?.name != STATUS_SUCCESSFUL) break
-            if (appUserId.isBlank()) appUserId = response.userData?.userId.orEmpty()
+        val answered = collector.collect { reset ->
+            val response = requestPurchaseUpdates(reset) ?: return@collect null
+            ReceiptPage(
+                successful = response.requestStatus?.name == STATUS_SUCCESSFUL,
+                hasMore = response.hasMore(),
+                appUserId = response.userData?.userId.orEmpty(),
+                receipts = pageOf(response),
+            )
         }
+        if (!answered) return BillingOutcome.Failed(NO_ANSWER)
 
         val receipt = collector.receipt ?: return BillingOutcome.Unavailable
-        if (appUserId.isBlank()) return BillingOutcome.Failed("Amazon hat keine Kundennummer geliefert.")
+        if (collector.appUserId.isBlank()) {
+            return BillingOutcome.Failed("Amazon hat keine Kundennummer geliefert.")
+        }
 
         return BillingOutcome.Purchased(
             BillingReceipt(
                 receiptId = receipt.receiptId,
-                appUserId = appUserId,
+                appUserId = collector.appUserId,
                 productId = receipt.productId,
             ),
         )
@@ -104,12 +106,12 @@ class AmazonPremiumBilling(context: Context) : PremiumBilling {
         }
     }
 
-    /** Eine Seite der Kaufhistorie (vollständige Historie, kein Reset-Offset). */
-    private suspend fun requestPurchaseUpdates(): PurchaseUpdatesResponse? {
+    /** Eine Seite der Kaufhistorie; `reset` nur beim ersten Aufruf `true`. */
+    private suspend fun requestPurchaseUpdates(reset: Boolean): PurchaseUpdatesResponse? {
         val deferred = CompletableDeferred<PurchaseUpdatesResponse>()
         updatesRequest = deferred
         return try {
-            PurchasingService.getPurchaseUpdates(true)
+            PurchasingService.getPurchaseUpdates(reset)
             withTimeoutOrNull(TIMEOUT_MS) { deferred.await() }
         } finally {
             updatesRequest = null

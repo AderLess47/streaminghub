@@ -1,5 +1,6 @@
 package de.streaminghub.app.billing
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -70,5 +71,46 @@ class ReceiptCollectorTest {
 
         assertEquals(2, collector.pages)
         assertNull(collector.receipt)
+    }
+
+    @Test
+    fun `the walk resets the history once and pages with reset false`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU)
+        val resets = mutableListOf<Boolean>()
+
+        val answered = collector.collect { reset ->
+            resets += reset
+            when (resets.size) {
+                1 -> ReceiptPage(
+                    successful = true,
+                    hasMore = true,
+                    appUserId = "amazon-user-1",
+                    receipts = listOf(receipt("other", sku = "premium_other")),
+                )
+                2 -> ReceiptPage(
+                    successful = true,
+                    hasMore = true,
+                    appUserId = "",
+                    receipts = listOf(receipt("r-late")),
+                )
+                else -> error("no page after the matching receipt")
+            }
+        }
+
+        assertTrue(answered)
+        assertEquals(listOf(true, false), resets)
+        assertEquals("r-late", collector.receipt?.receiptId)
+        assertEquals("amazon-user-1", collector.appUserId)
+        assertEquals(2, collector.pages)
+    }
+
+    @Test
+    fun `a silent store stops the walk without a receipt`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU)
+
+        assertFalse(collector.collect { null })
+
+        assertNull(collector.receipt)
+        assertEquals(0, collector.pages)
     }
 }
