@@ -165,19 +165,35 @@ export async function sendMail(
 
 /** Re-attempt delivery of an outbox entry (admin action). */
 export async function resendMail(id: string): Promise<DeliveryResult> {
-  const row = get<OutboxRow>(`SELECT id, status FROM outbox_emails WHERE id = ?`, id);
+  // R4/R3-03: Kein blindes Zurücksetzen auf queued und kein Entfernen eines
+  // fremden Lease-Besitzers. Der Status wird unmittelbar vor dem Versand
+  // geprüft; die eigentliche Übernahme erfolgt atomar im Claim von deliver().
+  const row = get<{
+    id: string;
+    status: string;
+    delivery_expires_at: string | null;
+  }>(
+    `SELECT id, status, delivery_expires_at FROM outbox_emails WHERE id = ?`,
+    id,
+  );
   if (!row) return { delivered: false, queued: false, id, reason: "provider_error" };
+  if (row.status === "sent") return { delivered: true, queued: false, id, reason: null };
+  if (row.status === "canceled" || row.status === "suppressed") {
+    return { delivered: false, queued: false, id, reason: "canceled" };
+  }
+  if (row.status !== "queued" && row.status !== "failed") {
+    return { delivered: false, queued: false, id, reason: "canceled" };
+  }
+  if (row.delivery_expires_at && Date.parse(row.delivery_expires_at) > Date.now()) {
+    return { delivered: false, queued: true, id, reason: "in_progress" };
+  }
   if (!isEmailConfigured()) {
     return { delivered: false, queued: true, id, reason: "email_not_configured" };
   }
 
-  run(
-    `UPDATE outbox_emails
-     SET status = 'queued', error = NULL, delivery_owner = NULL, delivery_expires_at = NULL,
-         next_attempt_at = NULL
-     WHERE id = ?`,
-    id,
-  );
+  // deliver() prüft Status und Lease erneut atomar beim Claim und übernimmt
+  // nur queued/failed ohne aktive Lease. force=1 erlaubt die manuelle
+  // Wiederholung auch nach dem automatischen Versuchslimit.
   return deliver(id, MAX_ATTEMPTS, true);
 }
 

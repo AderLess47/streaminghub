@@ -31,7 +31,7 @@ export type CheckoutOutcome =
   | { ok: true; url: string; sessionId: string }
   | {
       ok: false;
-      code: "not_configured" | "already_active" | "unsupported_channel" | "provider_error";
+      code: "not_configured" | "already_active" | "unsupported_channel" | "provider_error" | "stale";
       message: string;
     };
 
@@ -282,6 +282,12 @@ export async function createWebCheckout(params: {
       message: "Für dieses Konto ist bereits ein aktives Premium-Abonnement hinterlegt.",
     };
   }
+  // R4/R3-02: Relevanten Ausgangszustand vor der externen Abfrage festhalten.
+  // Jede Status-, Anbieter- oder Identitätsänderung erhöht state_version; die
+  // verspätete Checkout-Antwort darf diese Änderung nicht überschreiben.
+  const snapshotVersion = subscription.state_version ?? 0;
+  const snapshotProvider = subscription.provider;
+  const snapshotSubscriptionId = subscription.provider_subscription_id;
   if (!billingConfigured()) {
     return {
       ok: false,
@@ -329,40 +335,26 @@ export async function createWebCheckout(params: {
     if (params.consentVersion) body.set("metadata[consentVersion]", params.consentVersion);
   }
 
+  let response: Response;
+  let payload: { id?: string; url?: string; error?: { message?: string } };
   try {
-    const response = await stripeRequest("/v1/checkout/sessions", {
+    response = await stripeRequest("/v1/checkout/sessions", {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
-        "idempotency-key": `checkout-${params.userId}-${Math.floor(Date.now() / 60_000)}`,
+        // R4/R3-02: Eigene Idempotenz-ID je Aufruf. Parallele Aufrufe erhalten
+        // getrennte Sitzungen; die Verlierer-Sitzung wird unten gezielt beendet,
+        // statt die bereits freigegebene Gewinner-Sitzung zu treffen.
+        "idempotency-key": `checkout-${params.userId}-${randomUUID()}`,
       },
       // Stripe replaces the literal placeholder; keep its braces unescaped.
       body: body.toString().replace(/%7BCHECKOUT_SESSION_ID%7D/g, "{CHECKOUT_SESSION_ID}"),
     });
-    const payload = (await response.json()) as {
+    payload = (await response.json()) as {
       id?: string;
       url?: string;
       error?: { message?: string };
     };
-    if (!response.ok || !payload.url || !payload.id) {
-      console.error("stripe checkout error", response.status, payload.error?.message);
-      return {
-        ok: false,
-        code: "provider_error",
-        message: "Der Zahlungsdienstleister hat die Sitzung nicht erstellt. Bitte später erneut versuchen.",
-      };
-    }
-
-    run(
-      `UPDATE subscriptions
-       SET status = 'pending', provider = 'stripe', channel = 'web',
-           coupon_id = COALESCE(?, coupon_id), state_version = state_version + 1, updated_at = ?
-       WHERE user_id = ?`,
-      params.couponId ?? null,
-      nowIso(),
-      params.userId,
-    );
-    return { ok: true, url: payload.url, sessionId: payload.id };
   } catch (error) {
     console.error("stripe checkout failed", error);
     return {
@@ -370,6 +362,85 @@ export async function createWebCheckout(params: {
       code: "provider_error",
       message: "Der Zahlungsdienstleister ist derzeit nicht erreichbar.",
     };
+  }
+  if (!response.ok || !payload.url || !payload.id) {
+    console.error("stripe checkout error", response.status, payload.error?.message);
+    return {
+      ok: false,
+      code: "provider_error",
+      message: "Der Zahlungsdienstleister hat die Sitzung nicht erstellt. Bitte später erneut versuchen.",
+    };
+  }
+
+  const sessionId = payload.id;
+  const sessionUrl = payload.url;
+  let stale = false;
+  try {
+    transaction(() => {
+      const current = ensureSubscription(params.userId);
+      const changed =
+        (current.state_version ?? 0) !== snapshotVersion ||
+        current.provider !== snapshotProvider ||
+        current.provider_subscription_id !== snapshotSubscriptionId ||
+        effectiveStatus(current) === "active";
+      if (changed) {
+        stale = true;
+        return;
+      }
+      const updated = run(
+        `UPDATE subscriptions
+         SET status = 'pending', provider = 'stripe', channel = 'web',
+             coupon_id = COALESCE(?, coupon_id), state_version = state_version + 1, updated_at = ?
+         WHERE user_id = ? AND state_version = ? AND provider = ?
+           AND provider_subscription_id IS ?`,
+        params.couponId ?? null,
+        nowIso(),
+        params.userId,
+        snapshotVersion,
+        snapshotProvider,
+        snapshotSubscriptionId,
+      );
+      if (Number(updated.changes ?? 0) !== 1) stale = true;
+    });
+  } catch (error) {
+    console.error("stripe checkout state update failed", error);
+    // Die Sitzung wurde beim Anbieter bereits erzeugt, lokal aber nicht
+    // übernommen. Sie darf nicht als veralteter Link beim Kunden landen.
+    await expireStripeCheckoutSession(sessionId);
+    return {
+      ok: false,
+      code: "provider_error",
+      message: "Der Zahlungsdienstleister ist derzeit nicht erreichbar.",
+    };
+  }
+
+  if (stale) {
+    // Lokaler Zustand wurde zwischenzeitlich geändert (Abo aktiviert,
+    // gekündigt, Admin-/Anbieter-/Trial-Wechsel oder paralleler Checkout).
+    // Aktuellen Zustand bewahren, die fremde Sitzung beim Anbieter beenden und
+    // niemals eine URL oder Bestätigungsmail für den veralteten Versuch liefern.
+    await expireStripeCheckoutSession(sessionId);
+    return {
+      ok: false,
+      code: "stale",
+      message: "Der Abonnementstatus hat sich zwischenzeitlich geändert. Bitte lade die Seite neu.",
+    };
+  }
+  return { ok: true, url: sessionUrl, sessionId };
+}
+
+/** Beendet eine beim Anbieter erzeugte, lokal nicht übernommene Checkout-Sitzung. */
+async function expireStripeCheckoutSession(sessionId: string) {
+  try {
+    const response = await stripeRequest(
+      `/v1/checkout/sessions/${encodeURIComponent(sessionId)}/expire`,
+      { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" } },
+    );
+    if (!response.ok) {
+      console.error("stripe checkout expire error", response.status);
+    }
+  } catch (error) {
+    console.error("stripe checkout expire failed", error);
   }
 }
 
@@ -624,8 +695,130 @@ function invoiceIdOf(object: Record<string, unknown>): string | null {
   return null;
 }
 
-function invoiceSubscriptionId(object: Record<string, unknown>): string | null {
-  return idOf(object.subscription) ?? (typeof object.id === "string" && object.object === "subscription" ? object.id : null);
+type InvoiceSubscriptionResolution =
+  | { kind: "subscription"; subscriptionId: string }
+  | { kind: "without_subscription" }
+  | { kind: "missing" }
+  | { kind: "conflict"; ids: string[] };
+
+/**
+ * Einheitliche Rechnungs-Abonnementidentität (R4/R3-01).
+ *
+ * Unterstützte Stripe-Formate (offizielle API-Versionen):
+ * - vor 2025-03-31.basil: invoice.subscription (String oder expandiertes Objekt)
+ * - ab 2025-03-31.basil: invoice.parent.subscription_details.subscription
+ *   (nur bei parent.type = 'subscription_details'), ebenfalls expandierbar
+ * - Rechnungspositionen: line.subscription (älter) sowie
+ *   line.parent.subscription_item_details.subscription /
+ *   line.parent.invoice_item_details.subscription
+ *
+ * Fehlende Identität ist kein Treffer auf das aktuelle Abo. Widersprüche und
+ * unklare Formate gehen in die Abstimmung; nur eine ausdrücklich belegte
+ * Einzelrechnung ohne Abonnement (subscription: null, parent: null oder
+ * nicht-auftragsbezogener parent.type) wird wirkungslos ignoriert.
+ */
+function resolveInvoiceSubscription(object: Record<string, unknown>): InvoiceSubscriptionResolution {
+  const ids = new Set<string>();
+  let invalid = false;
+  let explicitNone = false;
+  let nonSubscriptionParent = false;
+  let sawField = false;
+
+  const add = (value: unknown) => {
+    const id = idOf(value);
+    if (id && id.trim()) ids.add(id.trim());
+    else invalid = true;
+  };
+  const consume = (value: unknown) => {
+    if (value === null) explicitNone = true;
+    else if (value === "" ) invalid = true;
+    else add(value);
+  };
+
+  if (Object.prototype.hasOwnProperty.call(object, "subscription")) {
+    sawField = true;
+    consume(object.subscription);
+  }
+  const legacyDetails = object.subscription_details;
+  if (legacyDetails && typeof legacyDetails === "object" && !Array.isArray(legacyDetails)) {
+    const details = legacyDetails as Record<string, unknown>;
+    if (Object.prototype.hasOwnProperty.call(details, "subscription")) {
+      sawField = true;
+      consume(details.subscription);
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(object, "parent")) {
+    sawField = true;
+    const parent = object.parent;
+    if (parent === null) {
+      explicitNone = true;
+    } else if (parent && typeof parent === "object" && !Array.isArray(parent)) {
+      const p = parent as Record<string, unknown>;
+      const type = typeof p.type === "string" ? p.type : "";
+      const details = p.subscription_details;
+      const hasDetails = Boolean(details && typeof details === "object" && !Array.isArray(details));
+      if (type === "subscription_details") {
+        if (!hasDetails) {
+          invalid = true;
+        } else {
+          const d = details as Record<string, unknown>;
+          if (!Object.prototype.hasOwnProperty.call(d, "subscription")) invalid = true;
+          else if (d.subscription === null) invalid = true;
+          else consume(d.subscription);
+        }
+      } else if (hasDetails) {
+        const d = details as Record<string, unknown>;
+        if (d.subscription !== undefined && d.subscription !== null) {
+          invalid = true;
+          if (type) nonSubscriptionParent = true;
+        } else if (type) {
+          nonSubscriptionParent = true;
+        } else {
+          invalid = true;
+        }
+      } else if (type) {
+        nonSubscriptionParent = true;
+      } else if (Object.keys(p).length === 0) {
+        invalid = true;
+      } else {
+        nonSubscriptionParent = true;
+      }
+    } else {
+      invalid = true;
+    }
+  }
+
+  const lines = object.lines;
+  if (lines && typeof lines === "object" && !Array.isArray(lines)) {
+    const data = (lines as { data?: unknown }).data;
+    if (Array.isArray(data)) {
+      for (const rawLine of data) {
+        if (!rawLine || typeof rawLine !== "object") continue;
+        const line = rawLine as Record<string, unknown>;
+        if (Object.prototype.hasOwnProperty.call(line, "subscription")) {
+          if (line.subscription !== null && line.subscription !== "") add(line.subscription);
+        }
+        const lineParent = line.parent;
+        if (lineParent && typeof lineParent === "object" && !Array.isArray(lineParent)) {
+          const p = lineParent as Record<string, unknown>;
+          for (const key of ["subscription_item_details", "invoice_item_details"]) {
+            const detail = p[key];
+            if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+              const subscription = (detail as Record<string, unknown>).subscription;
+              if (subscription !== undefined && subscription !== null) add(subscription);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (ids.size > 1) return { kind: "conflict", ids: [...ids].sort() };
+  if (nonSubscriptionParent && ids.size > 0) return { kind: "conflict", ids: [...ids].sort() };
+  if (invalid) return { kind: "missing" };
+  if (ids.size === 1) return { kind: "subscription", subscriptionId: [...ids][0] };
+  if (explicitNone || nonSubscriptionParent) return { kind: "without_subscription" };
+  return sawField ? { kind: "without_subscription" } : { kind: "missing" };
 }
 
 type InvoiceStateRow = {
@@ -878,6 +1071,11 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
       };
     }
 
+    const invoiceResolution =
+      event.type === "invoice.paid" || event.type === "invoice.payment_failed"
+        ? resolveInvoiceSubscription(event.data.object)
+        : null;
+
     const outcome = transaction(() => {
       const claim = get<{
         processing_state: string;
@@ -901,7 +1099,6 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         throw new ClaimLostError();
       }
 
-      const previousSub = ensureSubscription(userId);
       const markIgnored = (note: string) => {
         const marked = run(
           `UPDATE subscription_events
@@ -946,19 +1143,42 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         };
       };
 
+      // R4/R3-01: Rechnungsidentität vor jeder Fachwirkung prüfen. Eine
+      // fehlende oder widersprüchliche Abo-ID ist kein Treffer auf das aktuell
+      // gespeicherte Abo; eine belegte Einzelrechnung bleibt wirkungslos.
+      if (invoiceResolution) {
+        if (invoiceResolution.kind === "conflict") return markConflict("invoice_subscription_conflict");
+        if (invoiceResolution.kind === "missing") return markConflict("invoice_subscription_missing");
+        if (invoiceResolution.kind === "without_subscription") {
+          return markIgnored("invoice_without_subscription");
+        }
+      }
+
+      // Kundenidentität: Ein Kunde, der bereits einem anderen Konto zugeordnet
+      // ist, darf nicht über Metadaten auf dieses Konto wirken.
+      const eventCustomerId = idOf(object.customer);
+      const customerOwner = eventCustomerId ? findUserByCustomerId(eventCustomerId) : undefined;
+      if (customerOwner && customerOwner !== userId) {
+        return markConflict("customer_identity_mismatch");
+      }
+
+      const previousSub = ensureSubscription(userId);
+
       // Verspätetes älteres Ereignis: nicht anwenden, aber als ignoriert
       // abschließen, damit Retries nicht endlos erneut laufen.
       if (previousSub.event_watermark && eventTime < previousSub.event_watermark) {
         return markIgnored("older_than_watermark");
       }
 
-      // Abo-Identität des Ereignisses. Rechnungen tragen ihre Abo-ID im Feld
-      // `subscription`; fehlt sie, gilt die aktuell gespeicherte Abo-ID.
+      // Abo-Identität des Ereignisses. Rechnungen verwenden ausschließlich die
+      // normalisierte Identität; kein Rückfall auf das gespeicherte Abo.
       const eventSubscriptionId =
         event.type === "checkout.session.completed"
           ? checkoutInfo!.subscriptionId
-          : event.type === "invoice.paid" || event.type === "invoice.payment_failed"
-            ? invoiceSubscriptionId(object) ?? previousSub.provider_subscription_id
+          : invoiceResolution
+            ? invoiceResolution.kind === "subscription"
+              ? invoiceResolution.subscriptionId
+              : null
             : idOf(object.subscription) ??
               (typeof object.id === "string" ? object.id : null);
       const previousSubscriptionId =
@@ -1094,7 +1314,8 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
             | { data?: { period?: { end?: number } }[] }
             | undefined;
           const invoiceId = invoiceIdOf(object);
-          const invoiceSubId = invoiceSubscriptionId(object) ?? previousSub.provider_subscription_id;
+          const invoiceSubId =
+            invoiceResolution!.kind === "subscription" ? invoiceResolution!.subscriptionId : null;
           const fact = invoiceId ? getInvoiceState(invoiceId) : undefined;
           if (fact && fact.user_id !== userId) {
             return markConflict("invoice_user_mismatch");
@@ -1172,7 +1393,7 @@ export async function applyStripeEvent(event: StripeEvent, options: ApplyStripeO
         }
         case "invoice.payment_failed": {
           const invoiceId = invoiceIdOf(object);
-          const invoiceSubId = invoiceSubscriptionId(object) ?? previousSub.provider_subscription_id;
+          const invoiceSubId = invoiceResolution!.kind === "subscription" ? invoiceResolution!.subscriptionId : null;
           const fact = invoiceId ? getInvoiceState(invoiceId) : undefined;
           if (fact && fact.user_id !== userId) {
             return markConflict("invoice_user_mismatch");

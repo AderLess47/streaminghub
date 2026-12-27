@@ -19,11 +19,12 @@ const { all, get, nowIso, run, transaction } = await import("@/lib/db");
 const {
   applyStripeEvent,
   cancelSubscription,
+  createWebCheckout,
   queueStoreSubscriptionEndedTx,
   reconcileCheckoutSession,
   runPaymentRecovery,
 } = await import("@/lib/payments");
-const { enqueueMailSync } = await import("@/lib/mail");
+const { enqueueMailSync, resendMail, cancelOutboxMailByDedupeKey } = await import("@/lib/mail");
 const paymentsModule = await import("@/lib/payments");
 const mailModule = await import("@/lib/mail");
 const { env } = await import("@/lib/env");
@@ -1586,7 +1587,14 @@ await check("R2-04: ein Recovery-Lauf verarbeitet dieselbe Ereignis-ID höchsten
       id: "r2-04-unmapped",
       type: "invoice.paid",
       created: baseSec,
-      data: { object: { id: "in_r2_04", customer: "cus_unmapped_r2_04" } },
+      data: {
+      object: {
+        id: "in_r2_04",
+        customer: "cus_unmapped_r2_04",
+        subscription: "sub_r2_04",
+        lines: { data: [{ period: { end: baseSec + 30 * 86400 } }] },
+      },
+    },
     },
     { now: baseMs },
   );
@@ -1672,7 +1680,14 @@ await check("R2-04: mehrere offene Ereignisse kommen mit kleinem Batch fair vora
         id,
         type: "invoice.paid",
         created: baseSec,
-        data: { object: { id: invoice, customer } },
+        data: {
+          object: {
+            id: invoice,
+            customer,
+            subscription: `sub_${invoice}`,
+            lines: { data: [{ period: { end: baseSec + 30 * 86400 } }] },
+          },
+        },
       },
       { now: baseMs },
     );
@@ -1748,6 +1763,865 @@ await check("R2-04/Outbox: Mailwiederholung je Lauf einmal, gestaffelt und fair"
         const later = await runPaymentRecovery({ now: now + 7_200_000, batchLimit: 1 });
         assert.equal(later.mailsAttempted, 1);
         assert.equal(requests, 3);
+      },
+    );
+  });
+});
+
+/* --------------------- R4: R3-01 bis R3-03 Regressionen ------------------ */
+
+function stripeIdentityRow(userId: string) {
+  return get<{
+    status: string;
+    provider: string;
+    channel: string;
+    provider_customer_id: string | null;
+    provider_subscription_id: string | null;
+    current_period_end: string | null;
+    state_version: number;
+    event_watermark: string | null;
+    trial_ends_at: string | null;
+    trial_started_at: string | null;
+  }>(
+    `SELECT status, provider, channel, provider_customer_id, provider_subscription_id,
+            current_period_end, state_version, event_watermark, trial_ends_at, trial_started_at
+     FROM subscriptions WHERE user_id = ?`,
+    userId,
+  );
+}
+
+function seedStripeIdentitySub(
+  userId: string,
+  subscriptionId: string,
+  customerId: string,
+  periodEndIso = new Date(Date.now() + 30 * DAY).toISOString(),
+) {
+  seedUser(userId);
+  const at = nowIso();
+  run(
+    `INSERT INTO subscriptions
+       (id, user_id, plan, status, channel, provider, provider_customer_id, provider_subscription_id,
+        current_period_end, updated_at, created_at)
+     VALUES (?, ?, 'premium', 'active', 'web', 'stripe', ?, ?, ?, ?, ?)`,
+    `sub-row-${userId}`,
+    userId,
+    customerId,
+    subscriptionId,
+    periodEndIso,
+    at,
+    at,
+  );
+}
+
+function invoiceIdentityEvent(
+  id: string,
+  type: "invoice.paid" | "invoice.payment_failed",
+  userId: string | null,
+  invoiceId: string,
+  created: number,
+  subscription: unknown,
+  options: {
+    customer?: string;
+    attempt?: number;
+    nested?: boolean;
+    parent?: unknown;
+    extra?: Record<string, unknown>;
+  } = {},
+) {
+  const object: Record<string, unknown> = {
+    id: invoiceId,
+    object: "invoice",
+    customer: options.customer ?? `cus_${userId ?? "unknown"}`,
+    attempt_count: options.attempt ?? 1,
+    lines: { data: [{ period: { end: created + 30 * 86400 } }] },
+    ...(userId ? { metadata: { userId } } : {}),
+    ...(options.extra ?? {}),
+  };
+  if (options.nested) {
+    object.parent = options.parent ?? {
+      type: "subscription_details",
+      subscription_details: { subscription },
+    };
+  } else if (subscription !== undefined) {
+    object.subscription = subscription;
+  }
+  if (options.parent !== undefined && !options.nested) object.parent = options.parent;
+  return { id, type, created, data: { object } };
+}
+
+await check("R3-01: verschachtelte alte Rechnung lässt aktives Abo, Rechte, Gerät und Mails unverändert", async () => {
+  const periodEnd = new Date(Date.now() + 30 * DAY).toISOString();
+  seedStripeIdentitySub("r3-01-nested-old", "sub_new", "cus_a", periodEnd);
+  run(
+    `INSERT INTO devices (id, user_id, name, platform, status, created_at)
+     VALUES ('dev-r3-01', 'r3-01-nested-old', 'Wohnzimmer', 'firetv', 'active', ?)`,
+    nowIso(),
+  );
+  const before = stripeIdentityRow("r3-01-nested-old")!;
+  assert.equal(hasPremiumAccess("r3-01-nested-old"), true);
+  const result = await applyStripeEvent(
+    invoiceIdentityEvent(
+      "evt_r3_01_nested_old",
+      "invoice.payment_failed",
+      "r3-01-nested-old",
+      "in_old_nested",
+      1_800_700_000,
+      "sub_old",
+      { nested: true, customer: "cus_a", attempt: 1 },
+    ),
+  );
+  assert.equal(result.handled, false, "fremde Rechnung darf nicht angewendet werden");
+  const after = stripeIdentityRow("r3-01-nested-old")!;
+  assert.deepEqual(after, before, "Status, Laufzeit, Anbieter, IDs und Version bleiben erhalten");
+  assert.equal(hasPremiumAccess("r3-01-nested-old"), true);
+  assert.equal(
+    get<{ status: string }>(`SELECT status FROM devices WHERE id = 'dev-r3-01'`)!.status,
+    "active",
+    "fremde Rechnung darf kein Gerät widerrufen",
+  );
+  assert.equal(outboxCount(), 0, "keine irrtümliche Zahlungsfehlermail");
+  const event = eventRow("evt_r3_01_nested_old")!;
+  assert.equal(event.processing_state, "ambiguous");
+  assert.equal(event.processed_at, null);
+  const row = get<{ reconciliation_note: string | null }>(
+    `SELECT reconciliation_note FROM subscription_events WHERE provider_event_id = 'evt_r3_01_nested_old'`,
+  )!;
+  assert.equal(row.reconciliation_note, "subscription_identity_mismatch");
+});
+
+await check("R3-01: direkte und verschachtelte aktuelle Rechnung wirken korrekt (paid/failed, expandiert)", async () => {
+  const periodEnd = new Date(Date.now() + 30 * DAY).toISOString();
+  seedStripeIdentitySub("r3-01-current", "sub_current", "cus_current", periodEnd);
+  const failed = await applyStripeEvent(
+    invoiceIdentityEvent(
+      "evt_r3_01_nested_current_fail",
+      "invoice.payment_failed",
+      "r3-01-current",
+      "in_current_fail",
+      1_800_700_100,
+      { id: "sub_current", object: "subscription", status: "active" },
+      { nested: true, customer: "cus_current", attempt: 1 },
+    ),
+  );
+  assert.equal(failed.handled, true);
+  let row = stripeIdentityRow("r3-01-current")!;
+  assert.equal(row.status, "past_due");
+  assert.equal(row.provider_subscription_id, "sub_current");
+  assert.equal(row.provider_customer_id, "cus_current");
+  assert.equal(row.current_period_end, periodEnd);
+  assert.equal(outboxCount(), 1, "genau eine Fehlermail für aktuelle Rechnung");
+  const paid = await applyStripeEvent(
+    invoiceIdentityEvent(
+      "evt_r3_01_direct_current_paid",
+      "invoice.paid",
+      "r3-01-current",
+      "in_current_fail",
+      1_800_700_101,
+      { id: "sub_current", object: "subscription" },
+      { customer: "cus_current" },
+    ),
+  );
+  assert.equal(paid.handled, true);
+  row = stripeIdentityRow("r3-01-current")!;
+  assert.equal(row.status, "active");
+  assert.equal(row.provider_subscription_id, "sub_current");
+  const fact = get<{ state: string; subscription_id: string | null }>(
+    `SELECT state, subscription_id FROM subscription_invoice_states WHERE invoice_id = 'in_current_fail'`,
+  )!;
+  assert.equal(fact.state, "paid");
+  assert.equal(fact.subscription_id, "sub_current");
+  assert.equal(outboxCount(), 2, "Recovery-Mail zusätzlich, keine dritte Mail");
+});
+
+await check("R3-01: Widerspruch, fehlende Abo-ID und Einzelrechnung bleiben ohne Fachwirkung", async () => {
+  const periodEnd = new Date(Date.now() + 30 * DAY).toISOString();
+  seedStripeIdentitySub("r3-01-edge", "sub_live", "cus_edge", periodEnd);
+  const before = stripeIdentityRow("r3-01-edge")!;
+
+  const conflict = await applyStripeEvent(
+    invoiceIdentityEvent(
+      "evt_r3_01_conflict",
+      "invoice.payment_failed",
+      "r3-01-edge",
+      "in_conflict",
+      1_800_700_200,
+      "sub_live",
+      {
+        nested: true,
+        customer: "cus_edge",
+        extra: { subscription: "sub_live" },
+        parent: {
+          type: "subscription_details",
+          subscription_details: { subscription: "sub_other" },
+        },
+        attempt: 1,
+      },
+    ),
+  );
+  assert.equal(conflict.handled, false);
+  assert.equal(stripeIdentityRow("r3-01-edge")!.status, "active");
+  assert.equal(
+    get<{ reconciliation_note: string | null }>(
+      `SELECT reconciliation_note FROM subscription_events WHERE provider_event_id = 'evt_r3_01_conflict'`,
+    )!.reconciliation_note,
+    "invoice_subscription_conflict",
+  );
+
+  const missing = await applyStripeEvent({
+    id: "evt_r3_01_missing",
+    type: "invoice.payment_failed",
+    created: 1_800_700_201,
+    data: {
+      object: {
+        id: "in_missing",
+        object: "invoice",
+        customer: "cus_edge",
+        attempt_count: 1,
+        metadata: { userId: "r3-01-edge" },
+      },
+    },
+  });
+  assert.equal(missing.handled, false);
+  assert.equal(stripeIdentityRow("r3-01-edge")!.status, "active");
+  assert.equal(
+    get<{ processing_state: string; processed_at: string | null; reconciliation_note: string | null }>(
+      `SELECT processing_state, processed_at, reconciliation_note FROM subscription_events
+       WHERE provider_event_id = 'evt_r3_01_missing'`,
+    )!.reconciliation_note,
+    "invoice_subscription_missing",
+  );
+  assert.equal(outboxCount(), 0, "weder Widerspruch noch fehlende Identität mailen");
+
+  const oneOff = await applyStripeEvent({
+    id: "evt_r3_01_oneoff",
+    type: "invoice.payment_failed",
+    created: 1_800_700_202,
+    data: {
+      object: {
+        id: "in_oneoff",
+        object: "invoice",
+        customer: "cus_edge",
+        subscription: null,
+        parent: null,
+        attempt_count: 1,
+        metadata: { userId: "r3-01-edge" },
+      },
+    },
+  });
+  assert.equal(oneOff.handled, true);
+  assert.equal((oneOff as { ignoredStale?: boolean }).ignoredStale, true);
+  assert.deepEqual(stripeIdentityRow("r3-01-edge"), before, "Einzelrechnung ändert kein Abo");
+  assert.equal(outboxCount(), 0);
+  const oneOffRow = eventRow("evt_r3_01_oneoff")!;
+  assert.equal(oneOffRow.processing_state, "ignored");
+  assert.ok(oneOffRow.processed_at);
+  assert.equal(
+    get<{ reconciliation_note: string | null }>(
+      `SELECT reconciliation_note FROM subscription_events WHERE provider_event_id = 'evt_r3_01_oneoff'`,
+    )!.reconciliation_note,
+    "invoice_without_subscription",
+  );
+});
+
+await check("R3-01: Abo- und Anbieterwechsel sowie unterschiedliche Kunden bleiben getrennt", async () => {
+  const periodEnd = new Date(Date.now() + 30 * DAY).toISOString();
+  seedStripeIdentitySub("r3-01-edge", "sub_live", "cus_edge", periodEnd);
+  seedStripeIdentitySub("r3-01-switch", "sub_next", "cus_switch", periodEnd);
+  const oldSwitch = await applyStripeEvent(
+    invoiceIdentityEvent(
+      "evt_r3_01_switch_old",
+      "invoice.payment_failed",
+      "r3-01-switch",
+      "in_switch_old",
+      1_800_700_300,
+      "sub_previous",
+      { nested: true, customer: "cus_switch", attempt: 1 },
+    ),
+  );
+  assert.equal(oldSwitch.handled, false);
+  assert.equal(stripeIdentityRow("r3-01-switch")!.provider_subscription_id, "sub_next");
+  assert.equal(stripeIdentityRow("r3-01-switch")!.status, "active");
+  assert.equal(outboxCount(), 0);
+
+  // Aktives Store-Abo bleibt bei einer Stripe-Rechnung unverändert.
+  seedUser("r3-01-apple");
+  run(
+    `INSERT INTO subscriptions
+       (id, user_id, plan, status, channel, provider, provider_customer_id, provider_subscription_id,
+        current_period_end, updated_at, created_at)
+     VALUES ('sub-row-apple', 'r3-01-apple', 'premium', 'active', 'apple', 'apple', 'apple_tx', 'apple_prod', ?, ?, ?)`,
+    periodEnd,
+    nowIso(),
+    nowIso(),
+  );
+  const appleBefore = stripeIdentityRow("r3-01-apple")!;
+  const appleEvent = await applyStripeEvent(
+    invoiceIdentityEvent(
+      "evt_r3_01_apple",
+      "invoice.payment_failed",
+      "r3-01-apple",
+      "in_apple",
+      1_800_700_301,
+      "apple_prod",
+      { nested: true, customer: "apple_tx", attempt: 1, extra: { metadata: { userId: "r3-01-apple" } } },
+    ),
+  );
+  assert.equal(appleEvent.handled, false);
+  assert.deepEqual(stripeIdentityRow("r3-01-apple"), appleBefore);
+  assert.equal(
+    get<{ reconciliation_note: string | null }>(
+      `SELECT reconciliation_note FROM subscription_events WHERE provider_event_id = 'evt_r3_01_apple'`,
+    )!.reconciliation_note,
+    "provider_identity_mismatch",
+  );
+  assert.equal(outboxCount(), 0);
+
+  // Zweites Konto: Rechnung mit dessen Kunde und Abo wirkt nur dort.
+  seedStripeIdentitySub("r3-01-other", "sub_other", "cus_other", periodEnd);
+  const otherFailed = await applyStripeEvent({
+    id: "evt_r3_01_other_fail",
+    type: "invoice.payment_failed",
+    created: 1_800_700_302,
+    data: {
+      object: {
+        id: "in_other_fail",
+        object: "invoice",
+        customer: "cus_other",
+        subscription: "sub_other",
+        attempt_count: 1,
+      },
+    },
+  });
+  assert.equal(otherFailed.handled, true);
+  assert.equal(stripeIdentityRow("r3-01-other")!.status, "past_due");
+  assert.equal(stripeIdentityRow("r3-01-other")!.provider_subscription_id, "sub_other");
+  assert.equal(stripeIdentityRow("r3-01-edge")!.status, "active", "fremde Kundenidentität bleibt unberührt");
+  assert.equal(stripeIdentityRow("r3-01-switch")!.status, "active", "früheres Konto bleibt active");
+  assert.equal(outboxCount(), 1);
+});
+
+async function checkoutTestResponse(id: string, url = `https://checkout.test/${id}`) {
+  return jsonResponse({ id, url });
+}
+
+await check("R3-02: verspätete Checkout-Erstellung überschreibt aktiviertes Abo nicht und vergibt keinen Link", async () => {
+  seedUser("r3-02-race");
+  const gate = deferred<Response>();
+  const started = deferred<void>();
+  let expireCalls = 0;
+  let expiredId: string | null = null;
+  await withFetch(
+    async (url) => {
+      if (url.endsWith("/v1/checkout/sessions")) {
+        started.resolve();
+        return gate.promise;
+      }
+      if (url.includes("/v1/checkout/sessions/") && url.endsWith("/expire")) {
+        expireCalls++;
+        expiredId = decodeURIComponent(url.split("/v1/checkout/sessions/")[1].split("/expire")[0]);
+        return jsonResponse({ id: expiredId, status: "expired" });
+      }
+      throw new Error(`unerwarteter externer Aufruf: ${url}`);
+    },
+    async () => {
+      const pending = createWebCheckout({
+        userId: "r3-02-race",
+        email: "r3-02-race@example.test",
+        locale: "de",
+      });
+      await started.promise;
+      const activated = await applyStripeEvent({
+        id: "evt_r3_02_activate",
+        type: "customer.subscription.created",
+        created: 1_800_710_000,
+        data: {
+          object: {
+            id: "sub_paid",
+            customer: "cus_race",
+            status: "active",
+            current_period_end: Math.floor(Date.now() / 1000) + 30 * 86400,
+            metadata: { userId: "r3-02-race" },
+          },
+        },
+      });
+      assert.equal(activated.handled, true);
+      const before = stripeIdentityRow("r3-02-race")!;
+      assert.equal(before.status, "active");
+      assert.equal(before.provider_subscription_id, "sub_paid");
+      gate.resolve(await checkoutTestResponse("cs_race"));
+      const outcome = await pending;
+      assert.equal(outcome.ok, false, "verspäteter Checkout darf nicht erfolgreich sein");
+      assert.equal(!outcome.ok && outcome.code, "stale");
+      assert.equal("url" in outcome, false, "kein veralteter Checkout-Link");
+      assert.deepEqual(stripeIdentityRow("r3-02-race"), before, "aktives Abo bleibt vollständig erhalten");
+      assert.equal(outboxCount(), 0, "keine irreführende Mail");
+      assert.equal(expireCalls, 1, "erzeugte Sitzung wird widerrufen");
+      assert.equal(expiredId, "cs_race");
+    },
+  );
+});
+
+await check("R3-02: verspätete Checkout-Erstellung nach Kündigung, Admin, Anbieterwechsel und Trial", async () => {
+  for (const variant of ["cancel", "admin", "provider", "trial"] as const) {
+    resetDb();
+    const userId = `r3-02-${variant}`;
+    seedUser(userId);
+    const gate = deferred<Response>();
+    const started = deferred<void>();
+    let expireCalls = 0;
+    await withFetch(
+      async (url) => {
+        if (url.endsWith("/v1/checkout/sessions")) {
+          started.resolve();
+          return gate.promise;
+        }
+        if (url.includes("/v1/checkout/sessions/") && url.endsWith("/expire")) {
+          expireCalls++;
+          return jsonResponse({ status: "expired" });
+        }
+        throw new Error(`unerwarteter externer Aufruf: ${url}`);
+      },
+      async () => {
+        const pending = createWebCheckout({ userId, email: `${userId}@example.test`, locale: "de" });
+        await started.promise;
+        const future = new Date(Date.now() + 30 * DAY).toISOString();
+        if (variant === "cancel") {
+          run(
+            `UPDATE subscriptions SET status = 'canceled', provider = 'stripe', channel = 'web',
+               provider_subscription_id = 'sub_canceled', state_version = state_version + 1, updated_at = ?
+             WHERE user_id = ?`,
+            nowIso(),
+            userId,
+          );
+        } else if (variant === "admin") {
+          run(
+            `UPDATE subscriptions SET status = 'active', current_period_end = ?,
+               state_version = state_version + 1, updated_at = ? WHERE user_id = ?`,
+            future,
+            nowIso(),
+            userId,
+          );
+        } else if (variant === "provider") {
+          run(
+            `UPDATE subscriptions SET status = 'active', provider = 'apple', channel = 'apple',
+               provider_customer_id = 'apple_tx', provider_subscription_id = 'apple_prod',
+               current_period_end = ?, state_version = state_version + 1, updated_at = ? WHERE user_id = ?`,
+            future,
+            nowIso(),
+            userId,
+          );
+        } else {
+          run(
+            `UPDATE subscriptions SET trial_started_at = ?, trial_ends_at = ?, trial_used_at = ?,
+               trial_source = 'web', state_version = state_version + 1, updated_at = ? WHERE user_id = ?`,
+            nowIso(),
+            future,
+            nowIso(),
+            nowIso(),
+            userId,
+          );
+        }
+        const before = stripeIdentityRow(userId)!;
+        gate.resolve(await checkoutTestResponse(`cs_${variant}`));
+        const outcome = await pending;
+        assert.equal(outcome.ok, false, `${variant}: verspäteter Checkout muss verworfen werden`);
+        assert.equal(!outcome.ok && outcome.code, "stale", `${variant}: stale erwartet`);
+        assert.equal("url" in outcome, false, `${variant}: kein Link`);
+        assert.deepEqual(stripeIdentityRow(userId), before, `${variant}: Zustand bleibt erhalten`);
+        assert.equal(outboxCount(), 0, `${variant}: keine Mail`);
+        assert.equal(expireCalls, 1, `${variant}: Sitzung wird widerrufen`);
+      },
+    );
+  }
+});
+
+await check("R3-02: zwei parallele Checkout-Erstellungen, einer gewinnt, der andere wird storniert", async () => {
+  seedUser("r3-02-parallel");
+  let calls = 0;
+  const gates: Array<ReturnType<typeof deferred<Response>>> = [];
+  const expired: string[] = [];
+  await withFetch(
+    async (url) => {
+      if (url.endsWith("/v1/checkout/sessions")) {
+        calls++;
+        const gate = deferred<Response>();
+        gates.push(gate);
+        return gate.promise;
+      }
+      if (url.includes("/v1/checkout/sessions/") && url.endsWith("/expire")) {
+        expired.push(decodeURIComponent(url.split("/v1/checkout/sessions/")[1].split("/expire")[0]));
+        return jsonResponse({ status: "expired" });
+      }
+      throw new Error(`unerwarteter externer Aufruf: ${url}`);
+    },
+    async () => {
+      const first = createWebCheckout({ userId: "r3-02-parallel", email: "p@example.test", locale: "de" });
+      const second = createWebCheckout({ userId: "r3-02-parallel", email: "p@example.test", locale: "de" });
+      while (gates.length < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+      gates[0].resolve(await checkoutTestResponse("cs_first"));
+      gates[1].resolve(await checkoutTestResponse("cs_second"));
+      const outcomes = await Promise.all([first, second]);
+      const winners = outcomes.filter((outcome) => outcome.ok);
+      const losers = outcomes.filter((outcome) => !outcome.ok);
+      assert.equal(calls, 2, "beide Anfragen erreichen den Anbieter");
+      assert.equal(winners.length, 1, "genau ein Checkout-Link wird freigegeben");
+      assert.equal(losers.length, 1);
+      assert.equal(!losers[0].ok && losers[0].code, "stale");
+      assert.equal(expired.length, 1, "genau die Verlierer-Sitzung wird widerrufen");
+      if (winners[0].ok) {
+        assert.notEqual(expired[0], winners[0].sessionId, "Gewinner-Sitzung bleibt gültig");
+      }
+      const row = stripeIdentityRow("r3-02-parallel")!;
+      assert.equal(row.status, "pending");
+      assert.equal(row.provider, "stripe");
+      assert.equal(row.channel, "web");
+      assert.equal(row.state_version, 1, "genau eine lokale Zustandsänderung");
+      assert.equal(outboxCount(), 0);
+    },
+  );
+});
+
+await check("R3-02: Checkout-Erstellung und Bestätigung gleichzeitig sowie Fehler/Wiederholung und Normalfall", async () => {
+  // Gleichzeitige Bestätigung gewinnt; verspätete Erstellung wird verworfen.
+  seedUser("r3-02-confirm");
+  const gate = deferred<Response>();
+  const started = deferred<void>();
+  let expireCalls = 0;
+  await withFetch(
+    async (url) => {
+      if (url.endsWith("/v1/checkout/sessions")) {
+        started.resolve();
+        return gate.promise;
+      }
+      if (url.includes("/checkout/sessions/cs_confirm")) {
+        return checkoutSessionResponse("sub_confirmed", 1_800_720_000, "r3-02-confirm");
+      }
+      if (url.endsWith("/expire")) {
+        expireCalls++;
+        return jsonResponse({ status: "expired" });
+      }
+      throw new Error(`unerwarteter externer Aufruf: ${url}`);
+    },
+    async () => {
+      const creating = createWebCheckout({
+        userId: "r3-02-confirm",
+        email: "r3-02-confirm@example.test",
+        locale: "de",
+      });
+      await started.promise;
+      const confirmed = await reconcileCheckoutSession("cs_confirm", "r3-02-confirm");
+      assert.equal(confirmed.ok, true);
+      const active = stripeIdentityRow("r3-02-confirm")!;
+      assert.equal(active.status, "active");
+      assert.equal(active.provider_subscription_id, "sub_confirmed");
+      gate.resolve(await checkoutTestResponse("cs_loser"));
+      const created = await creating;
+      assert.equal(created.ok, false);
+      assert.equal(!created.ok && created.code, "stale");
+      assert.deepEqual(stripeIdentityRow("r3-02-confirm"), active);
+      assert.equal(expireCalls, 1);
+      assert.equal(outboxCount(), 1, "nur die Bestätigungsmail, keine doppelte Wirkung");
+    },
+  );
+
+  // Normalfall, aktives Abo, Anbieterfehler und kontrollierte Wiederholung.
+  resetDb();
+  seedUser("r3-02-normal");
+  let fail = false;
+  let creates = 0;
+  await withFetch(
+    async (url) => {
+      if (url.endsWith("/v1/checkout/sessions")) {
+        creates++;
+        if (fail) return jsonResponse({ error: { message: "down" } }, 500);
+        return checkoutTestResponse(`cs_ok_${creates}`);
+      }
+      if (url.endsWith("/expire")) throw new Error("Normalfall darf nicht stornieren");
+      throw new Error(`unerwarteter externer Aufruf: ${url}`);
+    },
+    async () => {
+      fail = true;
+      const failed = await createWebCheckout({
+        userId: "r3-02-normal",
+        email: "n@example.test",
+        locale: "de",
+      });
+      assert.equal(failed.ok, false);
+      assert.equal(!failed.ok && failed.code, "provider_error");
+      const untouched = stripeIdentityRow("r3-02-normal")!;
+      assert.equal(untouched.status, "none");
+      assert.equal(untouched.provider, "none");
+      assert.equal(untouched.state_version, 0);
+      fail = false;
+      const ok = await createWebCheckout({
+        userId: "r3-02-normal",
+        email: "n@example.test",
+        locale: "de",
+      });
+      assert.equal(ok.ok, true);
+      assert.equal(ok.ok && ok.url, "https://checkout.test/cs_ok_2");
+      const pending = stripeIdentityRow("r3-02-normal")!;
+      assert.equal(pending.status, "pending");
+      assert.equal(pending.provider, "stripe");
+      assert.equal(pending.channel, "web");
+      assert.equal(pending.state_version, 1);
+    },
+  );
+  resetDb();
+  seedStripeIdentitySub("r3-02-active", "sub_active", "cus_active");
+  let calls = 0;
+  await withFetch(
+    async () => {
+      calls++;
+      return checkoutTestResponse("cs_never");
+    },
+    async () => {
+      const outcome = await createWebCheckout({
+        userId: "r3-02-active",
+        email: "a@example.test",
+        locale: "de",
+      });
+      assert.equal(outcome.ok, false);
+      assert.equal(!outcome.ok && outcome.code, "already_active");
+      assert.equal(calls, 0);
+    },
+  );
+});
+
+function seedOutboxRow(
+  id: string,
+  status: string,
+  options: {
+    attempts?: number;
+    owner?: string | null;
+    lease?: string | null;
+    nextAttemptAt?: string | null;
+    dedupeKey?: string | null;
+    correlationId?: string | null;
+    error?: string | null;
+  } = {},
+) {
+  run(
+    `INSERT INTO outbox_emails
+       (id, to_email, subject, body_text, kind, status, attempts, error, created_at,
+        delivery_owner, delivery_expires_at, next_attempt_at, dedupe_key, correlation_id)
+     VALUES (?, 'r3-03@example.test', 'Test', 'Text', 'subscription', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id,
+    status,
+    options.attempts ?? 1,
+    options.error ?? null,
+    nowIso(),
+    options.owner ?? null,
+    options.lease ?? null,
+    options.nextAttemptAt ?? null,
+    options.dedupeKey ?? `mail:r3-03:${id}`,
+    options.correlationId ?? `evt_${id}`,
+  );
+}
+
+function outboxRow(id: string) {
+  return get<{
+    status: string;
+    attempts: number;
+    delivery_owner: string | null;
+    delivery_expires_at: string | null;
+    next_attempt_at: string | null;
+  }>(
+    `SELECT status, attempts, delivery_owner, delivery_expires_at, next_attempt_at
+     FROM outbox_emails WHERE id = ?`,
+    id,
+  )!;
+}
+
+await check("R3-03: manuelle Wiederholung storniert keine geschützten Zustände", async () => {
+  await withEmailKey(async () => {
+    seedOutboxRow("r3-03-canceled", "canceled", { error: "superseded" });
+    seedOutboxRow("r3-03-suppressed", "suppressed");
+    seedOutboxRow("r3-03-sent", "sent", { attempts: 2 });
+    let requests = 0;
+    await withFetch(
+      async () => {
+        requests++;
+        return jsonResponse({ id: "provider-r3-03" });
+      },
+      async () => {
+        const canceled = await resendMail("r3-03-canceled");
+        assert.equal(canceled.delivered, false);
+        assert.equal(canceled.queued, false);
+        assert.equal(canceled.reason, "canceled");
+        assert.equal(outboxRow("r3-03-canceled").status, "canceled");
+        assert.equal(outboxRow("r3-03-canceled").attempts, 1);
+
+        const suppressed = await resendMail("r3-03-suppressed");
+        assert.equal(suppressed.delivered, false);
+        assert.equal(suppressed.reason, "canceled");
+        assert.equal(outboxRow("r3-03-suppressed").status, "suppressed");
+
+        const sent = await resendMail("r3-03-sent");
+        assert.equal(sent.delivered, true);
+        assert.equal(outboxRow("r3-03-sent").status, "sent");
+        assert.equal(outboxRow("r3-03-sent").attempts, 2);
+        assert.equal(requests, 0, "kein Versand für storniert/gesperrt/gesendet");
+      },
+    );
+  });
+});
+
+await check("R3-03: aktive Lease wird nicht übernommen, abgelaufene Lease und fehlgeschlagener Auftrag bleiben zulässig", async () => {
+  await withEmailKey(async () => {
+    const future = new Date(Date.now() + 60_000).toISOString();
+    const past = new Date(Date.now() - 1_000).toISOString();
+    seedOutboxRow("r3-03-leased", "failed", { owner: "worker-a", lease: future });
+    let requests = 0;
+    await withFetch(
+      async () => {
+        requests++;
+        return jsonResponse({ id: "provider-ok" });
+      },
+      async () => {
+        const blocked = await resendMail("r3-03-leased");
+        assert.equal(blocked.delivered, false);
+        assert.equal(blocked.queued, true);
+        assert.equal(blocked.reason, "in_progress");
+        assert.equal(outboxRow("r3-03-leased").delivery_owner, "worker-a");
+        assert.equal(outboxRow("r3-03-leased").delivery_expires_at, future);
+        assert.equal(requests, 0, "aktive Lease bleibt unangetastet");
+      },
+    );
+
+    seedOutboxRow("r3-03-expired", "failed", {
+      owner: "dead-worker",
+      lease: past,
+      attempts: 2,
+      nextAttemptAt: future,
+    });
+    requests = 0;
+    await withFetch(
+      async () => {
+        requests++;
+        return jsonResponse({ id: "provider-expired" });
+      },
+      async () => {
+        const retried = await resendMail("r3-03-expired");
+        assert.equal(retried.delivered, true);
+        assert.equal(requests, 1, "genau ein Versand");
+        const row = outboxRow("r3-03-expired");
+        assert.equal(row.status, "sent");
+        assert.equal(row.attempts, 3);
+        assert.equal(row.delivery_owner, null);
+        assert.equal(row.delivery_expires_at, null);
+        assert.equal(row.next_attempt_at, null);
+      },
+    );
+
+    // Unterdrückte Adresse bleibt auch bei fehlgeschlagenem Auftrag geschützt.
+    seedOutboxRow("r3-03-address-suppressed", "failed");
+    run(
+      `INSERT INTO email_suppressions (email, reason, created_at) VALUES ('r3-03@example.test', 'bounce', ?)`,
+      nowIso(),
+    );
+    requests = 0;
+    await withFetch(
+      async () => {
+        requests++;
+        return jsonResponse({ id: "never" });
+      },
+      async () => {
+        const result = await resendMail("r3-03-address-suppressed");
+        assert.equal(result.delivered, false);
+        assert.equal(result.reason, "suppressed");
+        assert.equal(outboxRow("r3-03-address-suppressed").status, "suppressed");
+        assert.equal(requests, 0);
+      },
+    );
+    run("DELETE FROM email_suppressions");
+  });
+});
+
+await check("R3-03: parallele manuelle Wiederholungen senden genau einmal", async () => {
+  await withEmailKey(async () => {
+    seedOutboxRow("r3-03-parallel", "failed", { attempts: 2 });
+    const gate = deferred<Response>();
+    const started = deferred<void>();
+    let requests = 0;
+    await withFetch(
+      async () => {
+        requests++;
+        started.resolve();
+        return gate.promise;
+      },
+      async () => {
+        const first = resendMail("r3-03-parallel");
+        const second = resendMail("r3-03-parallel");
+        await started.promise;
+        gate.resolve(jsonResponse({ id: "provider-parallel" }));
+        const outcomes = await Promise.all([first, second]);
+        assert.equal(requests, 1, "nur ein Versand für zwei gleichzeitige Klicks");
+        assert.equal(outcomes.filter((outcome) => outcome.delivered).length, 1);
+        assert.equal(outcomes.filter((outcome) => outcome.reason === "in_progress").length, 1);
+        const row = outboxRow("r3-03-parallel");
+        assert.equal(row.status, "sent");
+        assert.equal(row.attempts, 3);
+        assert.equal(row.delivery_owner, null);
+      },
+    );
+  });
+});
+
+await check("R3-03: manuelle und automatische Wiederholung sowie Stornierung während des Versands", async () => {
+  await withEmailKey(async () => {
+    seedOutboxRow("r3-03-auto-manual", "failed", { attempts: 1 });
+    const gate = deferred<Response>();
+    const started = deferred<void>();
+    let requests = 0;
+    await withFetch(
+      async () => {
+        requests++;
+        started.resolve();
+        return gate.promise;
+      },
+      async () => {
+        const manual = resendMail("r3-03-auto-manual");
+        const recovery = runPaymentRecovery({ ownerPrefix: "r3-03-auto" });
+        await started.promise;
+        gate.resolve(jsonResponse({ id: "provider-once" }));
+        await Promise.all([manual, recovery]);
+        assert.equal(requests, 1, "manuell und automatisch ergeben nur einen Versand");
+        const row = outboxRow("r3-03-auto-manual");
+        assert.equal(row.status, "sent");
+        assert.equal(row.attempts, 2);
+      },
+    );
+
+    seedOutboxRow("r3-03-cancel-during", "failed", {
+      attempts: 1,
+      dedupeKey: "mail:r3-03-cancel-during",
+    });
+    const cancelGate = deferred<Response>();
+    const cancelStarted = deferred<void>();
+    requests = 0;
+    await withFetch(
+      async () => {
+        requests++;
+        cancelStarted.resolve();
+        return cancelGate.promise;
+      },
+      async () => {
+        const pending = resendMail("r3-03-cancel-during");
+        await cancelStarted.promise;
+        const canceled = cancelOutboxMailByDedupeKey(
+          "mail:r3-03-cancel-during",
+          "canceled during manual send",
+        );
+        assert.equal(canceled, 1);
+        cancelGate.resolve(jsonResponse({ id: "late-provider" }));
+        const result = await pending;
+        assert.equal(result.delivered, false);
+        assert.equal(result.reason, "canceled");
+        assert.equal(requests, 1);
+        const row = outboxRow("r3-03-cancel-during");
+        assert.equal(row.status, "canceled", "verspäteter Erfolg darf Stornierung nicht überschreiben");
+        assert.equal(row.delivery_owner, null);
       },
     );
   });
