@@ -20,7 +20,9 @@ Account deletion URL: `https://streaminghub.org/account-deletion`
 Processors that handle data on our behalf (not third-party transfers under
 Amazon's definition): Fly.io (hosting), Resend-compatible email delivery
 (`EMAIL_API_KEY`), Cloudflare R2 (APK downloads), Stripe (checkout, hosted by
-Stripe; card data never reaches us).
+Stripe; card data never reaches us), Amazon Appstore / Receipt Verification
+Service (receipt verification for Amazon In-App Purchasing; card data never
+reaches us).
 
 ## Data types collected
 
@@ -28,11 +30,11 @@ Stripe; card data never reaches us).
 | --- | --- | --- | --- | --- | --- |
 | User info | Name | Yes | No | Optional (display name) | App functionality, Account management |
 | User info | Email address | Yes | No | Required for an account | App functionality, Account management, Developer communications |
-| User info | User IDs | Yes | No | Required for an account | App functionality, Account management, Fraud prevention, security and compliance |
+| User info | User IDs | Yes | No | Required for an account; Amazon app user ID and receipt ID only when buying premium | App functionality, Account management, Fraud prevention, security and compliance |
 | Messages | Emails | Yes | No | Optional (support/contact only) | App functionality (support), Developer communications |
 | Other user-generated content | Stored M3U source URL | Yes | No | Optional, only when explicitly stored for a device | App functionality |
 | Device or other IDs | IP address, device name/model, platform, app version, activation token | Yes | No | Required for pairing; optional overall | App functionality, Fraud prevention, security and compliance |
-| Financial info | Payment info | No | No | — | Subscription status is stored, card data is entered at Stripe only |
+| Financial info | Payment info | No | No | — | Subscription status and store receipt metadata are stored; card data is entered at Stripe or Amazon only and never reaches us |
 | App activity | Interactions, search history, installed apps | No | No | — | Search and filters run on the device; no telemetry is sent |
 | App info and performance | Crash logs, diagnostics | No | No | — | No crash or diagnostics SDK is bundled |
 | Location | Approximate / precise location | No | No | — | App requests no location permission |
@@ -53,6 +55,9 @@ Stripe; card data never reaches us).
 - **IP address** — rate limiting, abuse prevention and the audit trail on the
   server (`sessions.ip`, `pairing_requests.ip`, `audit_log.ip`,
   `contact_messages.ip`).
+- **Amazon app user ID and receipt ID** — sent only when buying or restoring
+  premium in the Amazon build (`/api/v1/amazon/purchase`, `/api/v1/amazon/refresh`);
+  verified with Amazon RVS and stored in `iap_receipts`.
 - **Support and contact messages** — answering requests
   (`support_tickets`, `ticket_messages`, `contact_messages`).
 
@@ -95,9 +100,9 @@ Stripe; card data never reaches us).
 
 | Check | Result |
 | --- | --- |
-| Android permissions (`AndroidManifest.xml`) | only `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS` |
+| Android permissions (`AndroidManifest.xml`, `aapt dump badging`) | only `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS` plus the AndroidX-internal `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (not user-granted) |
 | Android dependencies (`build.gradle.kts`) | AndroidX, Media3, Coil, coroutines, JUnit — no ads/analytics/crash SDK |
-| Server calls in the app (`StreamingHubApi.kt`) | `/api/v1/pairing/request`, `/api/v1/pairing/status`, `/api/v1/me` |
+| Server calls in the app (`StreamingHubApi.kt`) | `/api/v1/pairing/request`, `/api/v1/pairing/status`, `/api/v1/me`, `/api/v1/amazon/purchase`, `/api/v1/amazon/refresh` |
 | Server schema (`src/lib/schema.ts`) | stores email, display name, locale, session IP/UA, device name/platform/version, optional M3U URL, support messages |
 | In-app deletion entry (`SettingsScreen`, `AccountDeletion`) | „Konto löschen“ opens `/account-deletion`; `AccountDeletionTest` pins the URL |
 | Cookies (`session.ts`, `api/consent/route.ts`, `api/locale`) | `sh_session`, `sh_consent`, `sh_locale` — all necessary, no optional scripts shipped |

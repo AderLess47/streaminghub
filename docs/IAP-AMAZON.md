@@ -156,7 +156,8 @@ Notes:
    tester accounts, and start the round.
 2. Testers install through the LAT link; purchases use Amazon test accounts, so
    no money moves even though the receipts are real.
-3. Turn the sandbox flag off for the round: `fly secrets unset AMAZON_RVS_SANDBOX`.
+3. Confirm the sandbox flag is unset for the round: `fly secrets unset AMAZON_RVS_SANDBOX`.
+   LAT uses production Amazon services and RVS production, not the RVS sandbox.
 4. Run [`../store/amazon/LAT-CHECKLIST.md`](../store/amazon/LAT-CHECKLIST.md):
    free account, purchase, restore, cancellation, second device, and the pending
    payment case.
