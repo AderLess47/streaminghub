@@ -81,6 +81,7 @@
     "test:support-tickets": "node scripts/run-support-tickets-tests.mjs",
     "test:auth-hardening": "node scripts/run-auth-hardening-tests.mjs",
     "test:payment-hardening": "node scripts/run-payment-hardening-tests.mjs",
+    "test:request-limits": "node scripts/run-request-limits-tests.mjs",
     "test:withdrawal-cancellation": "node scripts/run-withdrawal-cancellation-tests.mjs",
     "test:pending-focus": "node --test scripts/pending-focus.test.mjs",
     "test:contact-form": "node scripts/run-contact-form-tests.mjs",

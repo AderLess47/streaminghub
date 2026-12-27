@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { get, nowIso, run } from "@/lib/db";
 import { env } from "@/lib/env";
+import { BODY_LIMITS, readBodyText } from "@/lib/http-limits";
 
 export const runtime = "nodejs";
 
@@ -70,7 +71,13 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "not_configured" }, { status: 503 });
   }
 
-  const payload = await request.text();
+  let payload: string;
+  try {
+    // Rohe Bytes einmal lesen; die Svix-Signatur bezieht sich auf exakt diesen Text.
+    payload = await readBodyText(request, BODY_LIMITS.WEBHOOK_EMAIL);
+  } catch {
+    return NextResponse.json({ error: "invalid_request" }, { status: 400 });
+  }
   if (!verifySignature(payload, request.headers)) {
     return NextResponse.json({ error: "invalid_signature" }, { status: 401 });
   }
