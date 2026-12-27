@@ -3748,6 +3748,52 @@ await check("R8/R7-01-B: serverseitiger Abgleich mit fremder metadata.userId ode
   });
 });
 
+await check("R8/R7-01-B2: fehlender unabhängiger Eigentumsnachweis wird kontrolliert abgelehnt", async () => {
+  seedUser("r8-recon-orphan");
+  seedSubscriptionRow("r8-recon-orphan", { status: "none", provider: "none" });
+  const provider = createProvider();
+  let subscriptionFetches = 0;
+  await provider.withProvider(async () => {
+    provider.setOnSessionGet((id) =>
+      id === "cs_r8_orphan"
+        ? jsonResponse({
+            id: "cs_r8_orphan",
+            status: "complete",
+            payment_status: "paid",
+            customer: "cus_r8_orphan",
+            subscription: "sub_r8_orphan",
+          })
+        : null,
+    );
+    provider.setOnSubscriptionGet((id) => {
+      subscriptionFetches++;
+      return id === "sub_r8_orphan"
+        ? jsonResponse({
+            id: "sub_r8_orphan",
+            customer: "cus_r8_orphan",
+            status: "active",
+            current_period_end: Math.floor(Date.now() / 1000) + 30 * 86_400,
+            cancel_at_period_end: false,
+          })
+        : null;
+    });
+    const before = subscriptionRow("r8-recon-orphan")!;
+    const result = await reconcileCheckoutSession("cs_r8_orphan", "r8-recon-orphan");
+    assert.equal(result.ok, false);
+    assert.equal(!result.ok && result.code, "forbidden");
+    assert.deepEqual(subscriptionRow("r8-recon-orphan"), before);
+    assert.equal(subscriptionRow("r8-recon-orphan")!.status, "none");
+    assert.equal(subscriptionRow("r8-recon-orphan")!.provider_customer_id, null);
+    assert.equal(subscriptionRow("r8-recon-orphan")!.provider_subscription_id, null);
+    assert.equal(attemptRows("r8-recon-orphan").length, 0);
+    assert.equal(outboxCount(), 0);
+    assert.equal(subscriptionFetches, 0, "ohne Eigentumsnachweis keine externe Abo-Abfrage");
+    console.log(
+      `MESSUNG r8-01-missing-owner: abo=${subscriptionRow("r8-recon-orphan")!.status} mails=${outboxCount()} code=${!result.ok ? result.code : "ok"}`,
+    );
+  });
+});
+
 await check("R8/R7-01-C: konsistente bezahlte Sitzung aktiviert das richtige Konto genau einmal", async () => {
   seedUser("r8-consistent");
   const provider = createProvider();
@@ -3835,6 +3881,51 @@ await check("R8/R7-01-C: konsistente bezahlte Sitzung aktiviert das richtige Kon
     assert.equal(provider.uniqueSessions(), 1);
     console.log(
       `MESSUNG r8-consistent: abo=${sub.status} vorgang=${rows[0].status} mails=${outboxCount()} version=${sub.state_version}`,
+    );
+  });
+});
+
+await check("R8/R7-01-C2: unabhängiger metadata.userId-Nachweis bleibt gültig", async () => {
+  seedUser("r8-recon-metadata");
+  seedSubscriptionRow("r8-recon-metadata", { status: "none", provider: "none" });
+  const provider = createProvider();
+  const t0 = Date.UTC(2027, 0, 1, 11, 30, 0);
+  await provider.withProvider(async () => {
+    provider.setOnSessionGet((id) =>
+      id === "cs_r8_metadata"
+        ? jsonResponse({
+            id: "cs_r8_metadata",
+            created: Math.floor(t0 / 1000),
+            status: "complete",
+            payment_status: "paid",
+            customer: "cus_r8_metadata",
+            metadata: { userId: "r8-recon-metadata" },
+            subscription: "sub_r8_metadata",
+          })
+        : null,
+    );
+    provider.setOnSubscriptionGet((id) =>
+      id === "sub_r8_metadata"
+        ? jsonResponse({
+            id: "sub_r8_metadata",
+            customer: "cus_r8_metadata",
+            status: "active",
+            current_period_end: Math.floor(t0 / 1000) + 30 * 86_400,
+            cancel_at_period_end: false,
+          })
+        : null,
+    );
+    const result = await reconcileCheckoutSession("cs_r8_metadata", "r8-recon-metadata");
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.ok && result.status, "active");
+    const sub = subscriptionRow("r8-recon-metadata")!;
+    assert.equal(sub.status, "active");
+    assert.equal(sub.provider_customer_id, "cus_r8_metadata");
+    assert.equal(sub.provider_subscription_id, "sub_r8_metadata");
+    assert.equal(attemptRows("r8-recon-metadata").length, 0);
+    assert.equal(outboxCount(), 1, "genau eine Bestätigung für die legitime Zuordnung");
+    console.log(
+      `MESSUNG r8-01-metadata-owner: abo=${sub.status} bindung=${sub.provider_subscription_id} mails=${outboxCount()}`,
     );
   });
 });

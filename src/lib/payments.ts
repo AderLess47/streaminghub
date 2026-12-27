@@ -325,11 +325,13 @@ function findUserIdsBySubscriptionId(subscriptionId: string | null | undefined) 
 }
 
 /**
- * WP-01 R8/R7-01: Alle verfügbaren Kontobeweise werden gleichrangig geprüft.
- * Keine Feldpriorität darf einen Widerspruch übergehen. Quellen sind erwartete
- * und beobachtete Sitzungs-ID, angemeldetes Konto, lokaler Checkout-Vorgang,
+ * WP-01 R8/R7-01 + R8-01: Alle verfügbaren unabhängigen Kontobeweise werden
+ * gleichrangig geprüft. Keine Feldpriorität darf einen Widerspruch übergehen.
+ * Quellen sind erwartete und beobachtete Sitzungs-ID, lokaler Checkout-Vorgang,
  * metadata.userId, client_reference_id sowie lokale und Anbieter-Zuordnungen
- * von Kunde und Abo.
+ * von Kunde und Abo. Das aktuell angemeldete Konto ist nur ein
+ * Widerspruchsmerkmal und allein kein Eigentumsnachweis für eine externe
+ * Checkout-Sitzung.
  */
 function resolvePaymentOwner(evidence: PaymentOwnerEvidence): PaymentOwnerResolution {
   if (
@@ -356,7 +358,8 @@ function resolvePaymentOwner(evidence: PaymentOwnerEvidence): PaymentOwnerResolu
     owners.set(source, set);
   };
 
-  add("signed_in", evidence.signedInUserId);
+  const signedInUserId =
+    typeof evidence.signedInUserId === "string" ? evidence.signedInUserId.trim() : "";
   add("metadata", evidence.metadataUserId);
   add("client_reference", evidence.clientReferenceId);
   add("provider_subscription_metadata", evidence.providerSubscriptionMetadataUserId);
@@ -380,17 +383,22 @@ function resolvePaymentOwner(evidence: PaymentOwnerEvidence): PaymentOwnerResolu
     add("local_subscription", uid);
   }
 
-  const allOwners = new Set<string>();
+  const independentOwners = new Set<string>();
   for (const values of owners.values()) {
-    for (const value of values) allOwners.add(value);
+    for (const value of values) independentOwners.add(value);
   }
-  const details = [...owners.entries()].flatMap(([source, values]) =>
-    [...values].sort().map((value) => `${source}=${value}`),
-  );
+  const details = [
+    ...(signedInUserId ? [`signed_in=${signedInUserId}`] : []),
+    ...[...owners.entries()].flatMap(([source, values]) =>
+      [...values].sort().map((value) => `${source}=${value}`),
+    ),
+  ];
 
-  if (allOwners.size === 0) {
+  if (independentOwners.size === 0) {
     return { ok: false, reason: "no_user", details };
   }
+  const allOwners = new Set(independentOwners);
+  if (signedInUserId) allOwners.add(signedInUserId);
   if (
     evidence.customerId &&
     evidence.providerSubscriptionCustomerId &&
