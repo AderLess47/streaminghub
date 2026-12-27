@@ -479,6 +479,125 @@ await check("R2-05: freigestellter Zwischenpfad invalidiert öffentliche Freigab
   assert.equal(maintenanceNavigationState(failed, "/status"), "allowed");
 });
 
+await check("R3-03: Adminansicht zeigt Storniert und blendet unzulässige Wiederholungen aus", async () => {
+  const { default: AdminEmailsPage } = await import("@/app/admin/(panel)/emails/page");
+  const { env } = await import("@/lib/env");
+  const emailEnv = env.email as { apiKey: string };
+  const previousKey = emailEnv.apiKey;
+  emailEnv.apiKey = "re_test_ui";
+  run("DELETE FROM outbox_emails");
+  sessionToken.value = await createSession("support-1");
+  try {
+    const at = nowIso();
+    const activeLease = new Date(Date.now() + 60_000).toISOString();
+    const expiredLease = new Date(Date.now() - 60_000).toISOString();
+    const rows: [string, string, string | null, string | null][] = [
+      ["mail-ui-canceled", "canceled", null, null],
+      ["mail-ui-sent", "sent", null, null],
+      ["mail-ui-suppressed", "suppressed", null, null],
+      ["mail-ui-queued", "queued", null, null],
+      ["mail-ui-failed", "failed", null, null],
+      ["mail-ui-leased", "failed", "worker-a", activeLease],
+      ["mail-ui-expired", "failed", "worker-b", expiredLease],
+    ];
+    for (const [id, status, owner, expires] of rows) {
+      run(
+        `INSERT INTO outbox_emails
+           (id, to_email, subject, body_text, kind, status, attempts, created_at,
+            delivery_owner, delivery_expires_at)
+         VALUES (?, 'kunde@example.test', ?, 'Inhalt', 'subscription', ?, 1, ?, ?, ?)`,
+        id,
+        `Betreff ${id}`,
+        status,
+        at,
+        owner,
+        expires,
+      );
+    }
+
+    type ReactNodeLike = { type?: unknown; props?: Record<string, unknown> } | string | number | null | undefined | boolean | ReactNodeLike[];
+    const walk = (node: ReactNodeLike, visit: (element: { type?: unknown; props?: Record<string, unknown> }) => void) => {
+      if (Array.isArray(node)) {
+        for (const child of node) walk(child, visit);
+        return;
+      }
+      if (!node || typeof node !== "object") return;
+      const element = node as { type?: unknown; props?: Record<string, unknown> };
+      const props = element.props;
+      if (!props) return;
+      visit(element);
+      walk(props.children as ReactNodeLike, visit);
+    };
+    const collectText = (node: ReactNodeLike, out: string[] = []): string[] => {
+      if (Array.isArray(node)) {
+        for (const child of node) collectText(child, out);
+      } else if (typeof node === "string" || typeof node === "number") {
+        out.push(String(node));
+      } else if (node && typeof node === "object") {
+        const element = node as { props?: Record<string, unknown> };
+        if (element.props) collectText(element.props.children as ReactNodeLike, out);
+      }
+      return out;
+    };
+
+    const tree = (await AdminEmailsPage({ searchParams: Promise.resolve({}) })) as unknown as ReactNodeLike;
+    const details: { type?: unknown; props?: Record<string, unknown> }[] = [];
+    const findDetails = (node: ReactNodeLike) => {
+      walk(node, (element) => {
+        if (element.type === "details") details.push(element);
+      });
+    };
+    findDetails(tree);
+    const entries = new Map<string, { text: string; retry: boolean }>();
+    for (const entry of details) {
+      let retry = false;
+      walk(entry.props?.children as ReactNodeLike, (element) => {
+        if (element.type === "form") retry = true;
+      });
+      const text = collectText(entry.props?.children as ReactNodeLike).join(" ");
+      const idMatch = text.match(/Betreff (mail-ui-[a-z-]+)/);
+      if (idMatch) entries.set(idMatch[1], { text, retry });
+    }
+    const entry = (id: string) => {
+      const found = entries.get(id);
+      assert.ok(found, `Eintrag ${id} muss in der Adminansicht vorhanden sein`);
+      return found;
+    };
+
+    const canceled = entry("mail-ui-canceled");
+    assert.match(canceled.text, /Storniert/);
+    assert.equal(canceled.retry, false, "storniert: kein Retry-Formular");
+
+    const sent = entry("mail-ui-sent");
+    assert.match(sent.text, /Gesendet/);
+    assert.equal(sent.retry, false, "gesendet: kein Retry-Formular");
+
+    const suppressed = entry("mail-ui-suppressed");
+    assert.match(suppressed.text, /Gesperrt/);
+    assert.equal(suppressed.retry, false, "gesperrt: kein Retry-Formular");
+
+    const queued = entry("mail-ui-queued");
+    assert.match(queued.text, /Wartend/);
+    assert.equal(queued.retry, true, "wartend: Retry zulässig");
+
+    const failedMail = entry("mail-ui-failed");
+    assert.match(failedMail.text, /Fehlgeschlagen/);
+    assert.equal(failedMail.retry, true, "fehlgeschlagen: Retry zulässig");
+
+    const leased = entry("mail-ui-leased");
+    assert.match(leased.text, /Fehlgeschlagen/);
+    assert.equal(leased.retry, false, "aktive Lease: kein Retry-Formular");
+
+    const expired = entry("mail-ui-expired");
+    assert.match(expired.text, /Fehlgeschlagen/);
+    assert.equal(expired.retry, true, "abgelaufene Lease: Retry zulässig");
+  } finally {
+    emailEnv.apiKey = previousKey;
+    sessionToken.value = null;
+    run("DELETE FROM outbox_emails");
+  }
+});
+
 const failed = results.filter((result) => !result.ok);
 console.log(`\n${results.length - failed.length}/${results.length} Prüfungen bestanden.`);
 if (failed.length > 0) process.exitCode = 1;

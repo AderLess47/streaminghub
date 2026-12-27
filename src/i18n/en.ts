@@ -950,6 +950,7 @@ export const en: Dictionary = {
       queued: "Queued",
       sent: "Sent",
       failed: "Failed",
+      canceled: "Canceled",
       suppressed: "Suppressed",
       empty: "No messages in the outbox.",
       retry: "Send again",

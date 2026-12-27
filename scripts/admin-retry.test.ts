@@ -196,6 +196,69 @@ await check("Unbekannte Mail-ID wird als Fehlschlag protokolliert", async () => 
   });
 });
 
+await check("Stornierte Mail wird nicht reaktiviert, kein Versand, Audit zeigt Ablehnung", async () => {
+  run("DELETE FROM audit_log");
+  run("DELETE FROM outbox_emails");
+  const at = nowIso();
+  run(
+    `INSERT INTO outbox_emails (id, to_email, subject, body_text, kind, status, attempts,
+       error, created_at)
+     VALUES ('mail-canceled', 'kunde@example.test', 'Test', 'Hallo', 'subscription', 'canceled', 1,
+       'superseded by invoice.paid', ?)`,
+    at,
+  );
+  failProvider = false;
+  requests = 0;
+  await loginAs(adminId);
+
+  const digest = await runAction("mail-canceled");
+  assert.match(digest, /\/admin\/emails\?ok=failed/);
+  assert.equal(requests, 0, "stornierte Mail darf keinen Versand auslösen");
+  const row = outbox("mail-canceled");
+  assert.equal(row?.status, "canceled");
+  assert.equal(row?.attempts, 1);
+  const audit = latestAudit();
+  assert.equal(audit?.action, "admin.email_retry");
+  assert.equal(audit?.target_id, "mail-canceled");
+  assert.deepEqual(JSON.parse(audit?.meta ?? "{}"), {
+    delivered: false,
+    reason: "canceled",
+  });
+});
+
+await check("Aktive Delivery-Lease wird nicht manuell übernommen, Audit zeigt in_progress", async () => {
+  run("DELETE FROM audit_log");
+  run("DELETE FROM outbox_emails");
+  const at = nowIso();
+  const lease = new Date(Date.now() + 60_000).toISOString();
+  run(
+    `INSERT INTO outbox_emails (id, to_email, subject, body_text, kind, status, attempts,
+       error, created_at, delivery_owner, delivery_expires_at)
+     VALUES ('mail-leased', 'kunde@example.test', 'Test', 'Hallo', 'subscription', 'failed', 1,
+       'HTTP 500', ?, 'worker-a', ?)`,
+    at,
+    lease,
+  );
+  failProvider = false;
+  requests = 0;
+  await loginAs(adminId);
+
+  const digest = await runAction("mail-leased");
+  assert.match(digest, /\/admin\/emails\?ok=failed/);
+  assert.equal(requests, 0, "aktive Lease bleibt geschützt");
+  const row = get<{ status: string; delivery_owner: string | null; delivery_expires_at: string | null }>(
+    `SELECT status, delivery_owner, delivery_expires_at FROM outbox_emails WHERE id = 'mail-leased'`,
+  );
+  assert.equal(row?.status, "failed");
+  assert.equal(row?.delivery_owner, "worker-a");
+  assert.equal(row?.delivery_expires_at, lease);
+  const audit = latestAudit();
+  assert.deepEqual(JSON.parse(audit?.meta ?? "{}"), {
+    delivered: false,
+    reason: "in_progress",
+  });
+});
+
 await check("Support darf keinen Retry ausloesen", async () => {
   run("DELETE FROM audit_log");
   run("DELETE FROM outbox_emails");

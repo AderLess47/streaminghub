@@ -32,12 +32,15 @@ export default async function AdminEmailsPage({
     attempts: number;
     created_at: string;
     error: string | null;
+    delivery_expires_at: string | null;
   }>(
-    `SELECT id, to_email, subject, body_text, kind, status, provider_status, attempts, created_at, error
+    `SELECT id, to_email, subject, body_text, kind, status, provider_status, attempts, created_at, error,
+            delivery_expires_at
      FROM outbox_emails ORDER BY created_at DESC LIMIT ? OFFSET ?`,
     page.pageSize,
     page.offset,
   );
+  const nowMs = Date.now();
 
   const suppressions = all<{ email: string; reason: string; created_at: string }>(
     `SELECT email, reason, created_at FROM email_suppressions ORDER BY created_at DESC LIMIT 25`,
@@ -67,21 +70,35 @@ export default async function AdminEmailsPage({
                   {mail.provider_status ? ` · ${mail.provider_status}` : ""} · {mail.attempts}
                 </p>
               </div>
-              <Badge tone={mail.status === "sent" ? "ok" : mail.status === "failed" ? "danger" : "warn"}>
+              <Badge
+                tone={
+                  mail.status === "sent"
+                    ? "ok"
+                    : mail.status === "failed"
+                      ? "danger"
+                      : mail.status === "canceled"
+                        ? "neutral"
+                        : "warn"
+                }
+              >
                 {mail.status === "sent"
                   ? t.admin.emails.sent
                   : mail.status === "failed"
                     ? t.admin.emails.failed
-                    : mail.status === "suppressed"
-                      ? t.admin.emails.suppressed
-                      : t.admin.emails.queued}
+                    : mail.status === "canceled"
+                      ? t.admin.emails.canceled
+                      : mail.status === "suppressed"
+                        ? t.admin.emails.suppressed
+                        : t.admin.emails.queued}
               </Badge>
             </summary>
             <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-line/50 bg-ink/60 p-3 text-[0.7rem] leading-relaxed text-slate-300">
               {mail.body_text}
             </pre>
             {mail.error ? <p className="mt-2 text-[0.68rem] text-rose-300">{mail.error}</p> : null}
-            {mail.status !== "sent" && mail.status !== "suppressed" && isEmailConfigured() ? (
+            {(mail.status === "queued" || mail.status === "failed") &&
+            !(mail.delivery_expires_at && Date.parse(mail.delivery_expires_at) > nowMs) &&
+            isEmailConfigured() ? (
               <form action={retryEmailAction} className="mt-3">
                 <input type="hidden" name="emailId" value={mail.id} />
                 <FormStatus label={t.ui.saving} />

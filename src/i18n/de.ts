@@ -953,6 +953,7 @@ export const de = {
       queued: "Wartend",
       sent: "Gesendet",
       failed: "Fehlgeschlagen",
+      canceled: "Storniert",
       suppressed: "Gesperrt",
       empty: "Keine Nachrichten im Ausgang.",
       retry: "Erneut senden",
