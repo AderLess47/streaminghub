@@ -1,11 +1,20 @@
 /**
  * Herkunftsprüfung für zustandsändernde Browser-Aufrufe.
  *
- * Browser senden bei POST den Origin-Header. Native Clients senden weder
- * Origin noch Sec-Fetch-Site; sie sind durch Bearer-Tokens geschützt und
- * fallen unter den headerlosen Vertrag. Sobald ein Browser-Kontext erkennbar
- * ist (Origin oder Sec-Fetch-Site vorhanden), muss die Herkunft exakt
- * Schema, Host und Port der vertrauenswürdigen Anwendung entsprechen.
+ * Vertrauensmodell (siehe WP01_R2_ORIGIN_INTEGRATION.md):
+ * - Die öffentliche Herkunft kommt ausschließlich aus der festen Konfiguration
+ *   `APP_URL` (Schema, Host, Port). Sie gilt auch dann, wenn ein Reverse-Proxy
+ *   intern mit anderem Host/Port und HTTP spricht oder TLS terminiert.
+ * - Forwarded-Header (`X-Forwarded-Host`, `-Proto`, `-Port`) werden nie als
+ *   Vertrauensquelle verwendet. Sie sind vom Client beeinflussbar und dienen
+ *   hier höchstens als Information für Logs.
+ * - Ohne nutzbare `APP_URL` ist zusätzlich die direkte Same-Origin-Herkunft
+ *   erlaubt: Origin, Host-Header und Request-URL müssen exakt übereinstimmen.
+ * - Browser senden bei POST den Origin-Header. Native Clients senden weder
+ *   Origin noch Sec-Fetch-Site; sie sind durch Bearer-Tokens geschützt und
+ *   fallen unter den headerlosen Vertrag. Sobald ein Browser-Kontext erkennbar
+ *   ist (Origin oder Sec-Fetch-Site vorhanden), muss die Herkunft exakt
+ *   Schema, Host und Port einer vertrauenswürdigen Herkunft entsprechen.
  */
 
 function parseHostHeader(value: string | null): string | null {
@@ -25,7 +34,7 @@ function parseHostHeader(value: string | null): string | null {
   }
 }
 
-function parseOriginHeader(value: string): URL | null {
+function parseOriginHeader(value: string): string | null {
   const trimmed = value.trim();
   if (!trimmed || trimmed === "null") return null;
   try {
@@ -33,32 +42,58 @@ function parseOriginHeader(value: string): URL | null {
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
     // Keine Pfade, Abfragen oder Anmeldeinformationen im Origin-Header.
     if (trimmed.toLowerCase() !== url.origin) return null;
-    return url;
+    return url.origin.toLowerCase();
   } catch {
     return null;
   }
 }
 
-function trustedOrigins(requestUrl: URL, host: string): Set<string> {
-  const trusted = new Set<string>();
-  if (requestUrl.host.toLowerCase() === host) {
-    trusted.add(requestUrl.origin);
+/**
+ * Leitet die eine vertrauenswürdige öffentliche Herkunft aus `APP_URL` ab.
+ * Ungültige Werte, Pfade, Zugangsdaten oder Wildcards erweitern nichts.
+ */
+export function configuredPublicOrigin(): string | null {
+  const raw = process.env.APP_URL;
+  if (!raw) return null;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password) return null;
+    if (url.pathname !== "/" || url.search || url.hash) return null;
+    return url.origin.toLowerCase();
+  } catch {
+    return null;
   }
-  const configuredRaw = process.env.APP_URL;
-  if (configuredRaw) {
-    try {
-      const configured = new URL(configuredRaw);
-      if (
-        (configured.protocol === "http:" || configured.protocol === "https:") &&
-        configured.host.toLowerCase() === host
-      ) {
-        trusted.add(configured.origin);
-      }
-    } catch {
-      // Ungültige Konfiguration erweitert die erlaubten Ursprünge nicht.
-    }
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const value = hostname.toLowerCase();
+  return value === "localhost" || value === "127.0.0.1" || value === "[::1]";
+}
+
+function directOrigin(requestUrl: URL, host: string): string | null {
+  if (requestUrl.host.toLowerCase() === host) return requestUrl.origin.toLowerCase();
+  // Der Next.js-Standalone-Server bildet `request.url` intern mit
+  // `http://localhost:<port>` (unabhängig vom Host-Header). Ein direkter
+  // lokaler Zugriff über 127.0.0.1/[::1] mit passendem Host-Header und
+  // gleichem Port ist deshalb derselbe lokale Ursprung. Öffentliche Hosts
+  // bleiben ausschließlich über APP_URL vertrauenswürdig; ein manipulierter
+  // Host-Header mit fremdem Namen erzeugt weiterhin keine Herkunft.
+  let hostUrl: URL;
+  try {
+    hostUrl = new URL(`http://${host}`);
+  } catch {
+    return null;
   }
-  return trusted;
+  if (
+    requestUrl.protocol === "http:" &&
+    isLoopbackHostname(requestUrl.hostname) &&
+    isLoopbackHostname(hostUrl.hostname) &&
+    requestUrl.port === hostUrl.port
+  ) {
+    return new URL(`${requestUrl.protocol}//${host}`).origin.toLowerCase();
+  }
+  return null;
 }
 
 export function isSameOrigin(request: Request): boolean {
@@ -79,6 +114,8 @@ export function isSameOrigin(request: Request): boolean {
   const origin = parseOriginHeader(originHeader);
   if (!origin) return false;
 
+  // Bei vorhandenem Origin muss der Host-Header kanonisch sein. Er beweist
+  // nicht die öffentliche Herkunft, verhindert aber mehrdeutige Anfragen.
   const host = parseHostHeader(request.headers.get("host"));
   if (!host) return false;
 
@@ -89,8 +126,15 @@ export function isSameOrigin(request: Request): boolean {
     return false;
   }
   if (requestUrl.protocol !== "http:" && requestUrl.protocol !== "https:") return false;
-  // Host-Header und Aufruf-URL dürfen sich nicht widersprechen.
-  if (requestUrl.host.toLowerCase() !== host) return false;
 
-  return trustedOrigins(requestUrl, host).has(origin.origin);
+  // 1. Die konfigurierte öffentliche Herkunft ist maßgeblich. Sie bleibt
+  //    gültig, wenn der Proxy intern einen anderen Host/Port oder HTTP nutzt.
+  const configured = configuredPublicOrigin();
+  if (configured && origin === configured) return true;
+
+  // 2. Direkte Same-Origin-Aufrufe (lokaler Zugriff, Entwicklung) sind nur
+  //    erlaubt, wenn Request-URL und Host-Header übereinstimmen. Damit kann
+  //    ein manipulierter Host- oder Forwarded-Header keine neue Herkunft
+  //    erzeugen.
+  return directOrigin(requestUrl, host) === origin;
 }

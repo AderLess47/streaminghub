@@ -453,6 +453,105 @@ await check("F10: exact scheme, host and port match are accepted", () => {
   );
 });
 
+await check("R1-01: öffentliche APP_URL wirkt hinter internem Proxy-Host und TLS-Terminierung", () => {
+  const previous = process.env.APP_URL;
+  process.env.APP_URL = "https://app.example.test";
+  try {
+    // Next/Proxy intern: HTTP auf 127.0.0.1:3001; Browser: HTTPS öffentlich.
+    const base = "http://127.0.0.1:3001/api/auth/login";
+    const internal = {
+      host: "127.0.0.1:3001",
+      origin: "https://app.example.test",
+      "sec-fetch-site": "same-origin",
+      "x-forwarded-host": "app.example.test",
+      "x-forwarded-proto": "https",
+      "x-forwarded-port": "443",
+    };
+    assert.equal(isSameOrigin(originRequest(base, internal)), true);
+    // Ohne Forwarded-Header genauso: sie sind keine Vertrauensquelle.
+    assert.equal(
+      isSameOrigin(originRequest(base, { host: "127.0.0.1:3001", origin: "https://app.example.test" })),
+      true,
+    );
+    // Fremde Herkunft bleibt abgelehnt, auch mit passenden Forwarded-Headern
+    // oder wenn der Angreifer den Forwarded-Host auf seine Domain setzt.
+    assert.equal(
+      isSameOrigin(
+        originRequest(base, {
+          ...internal,
+          origin: "https://evil.example",
+          "x-forwarded-host": "evil.example",
+          "x-forwarded-proto": "https",
+        }),
+      ),
+      false,
+    );
+    // Falsches Schema oder falscher Port der öffentlichen Herkunft bleibt fremd.
+    assert.equal(
+      isSameOrigin(originRequest(base, { ...internal, origin: "http://app.example.test" })),
+      false,
+    );
+    assert.equal(
+      isSameOrigin(originRequest(base, { ...internal, origin: "https://app.example.test:8443" })),
+      false,
+    );
+    // Direkter lokaler Zugriff mit gleicher Herkunft bleibt möglich, obwohl die
+    // öffentliche APP_URL eine andere ist; Request-URL und Host müssen passen.
+    assert.equal(
+      isSameOrigin(
+        originRequest("http://127.0.0.1:3001/api/auth/login", {
+          host: "127.0.0.1:3001",
+          origin: "http://127.0.0.1:3001",
+        }),
+      ),
+      true,
+    );
+    // Widerspruch zwischen Request-URL und Host-Header erzeugt keine neue Herkunft.
+    assert.equal(
+      isSameOrigin(
+        originRequest("http://127.0.0.1:3001/api/auth/login", {
+          host: "evil.example",
+          origin: "http://evil.example",
+        }),
+      ),
+      false,
+    );
+    // Next-Standalone setzt intern request.url auf http://localhost:<port>,
+    // während der lokale Browser 127.0.0.1:<port> als Host/Origin sendet.
+    assert.equal(
+      isSameOrigin(
+        originRequest("http://localhost:3001/api/auth/login", {
+          host: "127.0.0.1:3001",
+          origin: "http://127.0.0.1:3001",
+        }),
+      ),
+      true,
+    );
+    // Falscher Port bleibt auch lokal fremd.
+    assert.equal(
+      isSameOrigin(
+        originRequest("http://localhost:3001/api/auth/login", {
+          host: "127.0.0.1:3001",
+          origin: "http://127.0.0.1:3002",
+        }),
+      ),
+      false,
+    );
+    // Ungültige oder Wildcard-APP_URL erweitert nichts.
+    for (const invalid of ["*", "https://*.example.test", "https://app.example.test/path", "http://user:pw@app.example.test"]) {
+      process.env.APP_URL = invalid;
+      assert.equal(
+        isSameOrigin(originRequest(base, { host: "127.0.0.1:3001", origin: "https://app.example.test" })),
+        false,
+        `ungültige APP_URL ${invalid}`,
+      );
+    }
+  } finally {
+    if (previous === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = previous;
+  }
+});
+
 await check("F10: wrong scheme, port, host and same-site subdomain are rejected", () => {
   const base = "https://app.example/api/x";
   const host = { host: "app.example" };

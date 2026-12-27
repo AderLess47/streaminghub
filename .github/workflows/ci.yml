@@ -471,6 +471,11 @@ jobs:
       - name: Next.js-Build
         run: npm run build
 
+      # R1-01: echter Standalone-Server mit lokalem Reverse-Proxy, HTTPS-App_URL
+      # und synthetischen Konten (keine externen Zugriffe).
+      - name: Standalone-Origin-Integration
+        run: npm run test:origin-standalone
+
   # Builds the actual production image and starts the staging two-process
   # entrypoint. No Fly token or production secret is used.
   docker-staging-smoke:
