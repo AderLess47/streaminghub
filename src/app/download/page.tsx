@@ -5,6 +5,7 @@ import { Alert, Badge, InfoRow, PageHeader } from "@/components/ui";
 import { androidRelease } from "@/lib/android-release";
 import { getI18n } from "@/i18n";
 import { env } from "@/lib/env";
+import { safeHttpsUrl } from "@/lib/safe-url";
 
 export const metadata: Metadata = { title: "Download" };
 
@@ -16,11 +17,9 @@ type PlatformKey = "firetv" | "androidtv" | "android";
 export default async function DownloadPage() {
   const { t } = await getI18n();
 
-  // Nur echte Store-Links: eine leere, relative oder halb gepflegte URL darf
-  // keinen Kaufweg öffnen, den es nicht gibt.
-  const amazonStoreUrl = /^https:\/\/\S+$/.test(env.downloads.amazonStore)
-    ? env.downloads.amazonStore
-    : "";
+  // Nur echte Store-Links: eine leere, relative, hostlose oder halb gepflegte
+  // URL darf keinen Kaufweg öffnen, den es nicht gibt.
+  const amazonStoreUrl = safeHttpsUrl(env.downloads.amazonStore);
 
   const platforms: { key: PlatformKey; url: string; icon: "tv" | "devices" | "phone" }[] = [
     { key: "firetv", url: "/app.apk", icon: "tv" },

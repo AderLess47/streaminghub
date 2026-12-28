@@ -112,11 +112,27 @@ test("the Amazon banner tells the truth and comes from i18n", () => {
   assert.match(downloadPage, /t\.download\.amazon\.pendingHint/);
 });
 
-test("the store button only opens a validated https link in a new tab", () => {
-  assert.ok(
-    downloadPage.includes("/^https:\\/\\/\\S+$/"),
-    "AMAZON_STORE_URL must be validated before it becomes a link",
+test("the store button only opens a validated https link in a new tab", async () => {
+  const { safeHttpsUrl } = await import("../src/lib/safe-url.ts");
+  for (const invalid of ["", "   ", "/app.apk", "https://?x", "https://", "http://example.test/store"]) {
+    assert.equal(safeHttpsUrl(invalid), "", `invalid store URL must be rejected: ${invalid}`);
+  }
+  assert.equal(
+    safeHttpsUrl("https://www.amazon.de/dp/B000000000?tag=example"),
+    "https://www.amazon.de/dp/B000000000?tag=example",
+    "a valid https store URL must pass unchanged",
   );
+  assert.equal(
+    safeHttpsUrl(" https://www.amazon.de/dp/B000000000 "),
+    "https://www.amazon.de/dp/B000000000",
+    "surrounding whitespace must be trimmed",
+  );
+  assert.match(
+    downloadPage,
+    /safeHttpsUrl\(env\.downloads\.amazonStore\)/,
+    "AMAZON_STORE_URL must be parsed and validated before it becomes a link",
+  );
+  assert.doesNotMatch(downloadPage, /\/\^https:/, "the page must not rely on a bare regex");
   assert.match(downloadPage, /target="_blank"/, "an external store link must not replace the page");
   assert.match(downloadPage, /rel="noopener noreferrer"/);
   assert.match(

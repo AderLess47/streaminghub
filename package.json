@@ -25,7 +25,7 @@
     "check:trigger-secrets": "node scripts/check-trigger-secrets.mjs",
     "check:job-names": "node scripts/check-job-names.mjs",
     "check:deploy-environment": "node scripts/check-deploy-environment.mjs",
-    "test:download-page": "node --test scripts/download-page.test.mjs",
+    "test:download-page": "node --experimental-strip-types --test scripts/download-page.test.mjs",
     "test:app-versions": "node --test scripts/check-app-versions.test.mjs",
     "test:release-sync": "node --test scripts/release-sync.test.mjs",
     "test:curl-timeouts": "node --test scripts/check-curl-timeouts.test.mjs",
