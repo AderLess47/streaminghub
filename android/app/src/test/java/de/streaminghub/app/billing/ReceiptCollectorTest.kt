@@ -90,7 +90,7 @@ class ReceiptCollectorTest {
                 2 -> ReceiptPage(
                     successful = true,
                     hasMore = true,
-                    appUserId = "",
+                    appUserId = "amazon-user-1",
                     receipts = listOf(receipt("r-late")),
                 )
                 else -> error("no page after the matching receipt")
@@ -112,5 +112,105 @@ class ReceiptCollectorTest {
 
         assertNull(collector.receipt)
         assertEquals(0, collector.pages)
+    }
+
+    @Test
+    fun `A to A accepts the receipt from the same Amazon user`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU)
+        val resets = mutableListOf<Boolean>()
+
+        val answered = collector.collect { reset ->
+            resets += reset
+            when (resets.size) {
+                1 -> ReceiptPage(true, true, "A", emptyList())
+                2 -> ReceiptPage(true, false, "A", listOf(receipt("receipt-A")))
+                else -> error("unexpected extra page")
+            }
+        }
+
+        assertTrue(answered)
+        assertEquals(listOf(true, false), resets)
+        assertEquals("receipt-A", collector.receipt?.receiptId)
+        assertEquals("A", collector.appUserId)
+        assertEquals(2, collector.pages)
+        assertNull(collector.failure)
+        val outcome = collector.restoreOutcome(answered) as BillingOutcome.Purchased
+        assertEquals("receipt-A", outcome.receipt.receiptId)
+        assertEquals("A", outcome.receipt.appUserId)
+    }
+
+    @Test
+    fun `A to B aborts before taking the receipt from another Amazon user`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU)
+        val resets = mutableListOf<Boolean>()
+
+        val answered = collector.collect { reset ->
+            resets += reset
+            when (resets.size) {
+                1 -> ReceiptPage(true, true, "A", emptyList())
+                2 -> ReceiptPage(true, false, "B", listOf(receipt("receipt-B")))
+                else -> error("unexpected extra page")
+            }
+        }
+
+        assertTrue(answered)
+        assertEquals(listOf(true, false), resets)
+        assertNull(collector.receipt)
+        assertEquals("A", collector.appUserId)
+        assertEquals(ReceiptCollector.ERROR_APP_USER_ID_CHANGED, collector.failure)
+        assertEquals(
+            BillingOutcome.Failed(ReceiptCollector.ERROR_APP_USER_ID_CHANGED),
+            collector.restoreOutcome(answered),
+        )
+    }
+
+    @Test
+    fun `A to blank aborts before taking the receipt without an Amazon user`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU)
+        val resets = mutableListOf<Boolean>()
+
+        val answered = collector.collect { reset ->
+            resets += reset
+            when (resets.size) {
+                1 -> ReceiptPage(true, true, "A", emptyList())
+                2 -> ReceiptPage(true, false, "", listOf(receipt("receipt-blank")))
+                else -> error("unexpected extra page")
+            }
+        }
+
+        assertTrue(answered)
+        assertEquals(listOf(true, false), resets)
+        assertNull(collector.receipt)
+        assertEquals("A", collector.appUserId)
+        assertEquals(ReceiptCollector.ERROR_MISSING_APP_USER_ID, collector.failure)
+        assertEquals(
+            BillingOutcome.Failed(ReceiptCollector.ERROR_MISSING_APP_USER_ID),
+            collector.restoreOutcome(answered),
+        )
+    }
+
+    @Test
+    fun `blank to B aborts on the first page before reading the second page`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU)
+        val resets = mutableListOf<Boolean>()
+
+        val answered = collector.collect { reset ->
+            resets += reset
+            when (resets.size) {
+                1 -> ReceiptPage(true, true, "", emptyList())
+                2 -> ReceiptPage(true, false, "B", listOf(receipt("receipt-B")))
+                else -> error("unexpected extra page")
+            }
+        }
+
+        assertTrue(answered)
+        assertEquals(listOf(true), resets)
+        assertNull(collector.receipt)
+        assertEquals("", collector.appUserId)
+        assertEquals(ReceiptCollector.ERROR_MISSING_APP_USER_ID, collector.failure)
+        assertEquals(
+            BillingOutcome.Failed(ReceiptCollector.ERROR_MISSING_APP_USER_ID),
+            collector.restoreOutcome(answered),
+        )
     }
 }
