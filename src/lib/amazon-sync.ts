@@ -12,11 +12,14 @@ import {
 import {
   applyCanceledReceiptDecision,
   applyVerifiedReceiptDecision,
+  captureReceiptBinding,
+  getReceipt,
   type ReceiptRow,
 } from "./amazon-subscriptions";
 import { deliverOutboxMail } from "./mail";
 
 const DAY = 86_400_000;
+const MAX_VERIFY_ATTEMPTS = 3;
 
 export type SyncResult = {
   checked: number;
@@ -65,43 +68,61 @@ export async function syncAmazonReceipts(options: SyncOptions): Promise<SyncResu
   const rows = selectDueReceipts(now, 3, options.limit ?? 200);
   const result: SyncResult = { checked: 0, updated: 0, canceled: 0, failed: 0 };
 
-  for (const row of rows) {
+  for (const initialRow of rows) {
     result.checked += 1;
-    const outcome = await options.verify(row);
-    if (!outcome.ok) {
-      if (outcome.code === "canceled") {
-        const applied = applyCanceledReceiptDecision({
-          userId: row.user_id,
-          receiptId: row.receipt_id,
-          appUserId: row.app_user_id,
-        });
-        await deliverOutboxMail(applied.outboxId, 1);
-        if (applied.applied) result.canceled += 1;
-        continue;
+    let settled = false;
+    for (let attempt = 0; attempt < MAX_VERIFY_ATTEMPTS && !settled; attempt += 1) {
+      const row = getReceipt(initialRow.receipt_id);
+      if (!row || row.user_id !== initialRow.user_id) {
+        settled = true;
+        break;
       }
-      result.failed += 1;
-      continue;
-    }
+      const binding = captureReceiptBinding(row.user_id);
+      const outcome = await options.verify(row);
+      if (!outcome.ok) {
+        if (outcome.code === "canceled") {
+          const applied = applyCanceledReceiptDecision({
+            userId: row.user_id,
+            receiptId: row.receipt_id,
+            appUserId: row.app_user_id,
+            binding,
+          });
+          if (applied.reason === "stale_binding") continue;
+          await deliverOutboxMail(applied.outboxId, 1);
+          if (applied.applied) result.canceled += 1;
+          settled = true;
+          break;
+        }
+        result.failed += 1;
+        settled = true;
+        break;
+      }
 
-    const state = receiptState(outcome.receipt, now);
-    const applied = applyVerifiedReceiptDecision({
-      userId: row.user_id,
-      appUserId: row.app_user_id,
-      receipt: outcome.receipt,
-      state,
-      rawResponse: null,
-    });
-    await deliverOutboxMail(applied.outboxId, 1);
-    if (!applied.applied) {
-      // Überholter, fremder oder uneindeutiger Beleg: nur das Belegprotokoll
-      // wurde aktualisiert, keine Rechte und keine Zähler.
-      continue;
+      const state = receiptState(outcome.receipt, now);
+      const applied = applyVerifiedReceiptDecision({
+        userId: row.user_id,
+        appUserId: row.app_user_id,
+        receipt: outcome.receipt,
+        state,
+        rawResponse: null,
+        binding,
+      });
+      if (applied.reason === "stale_binding") continue;
+      await deliverOutboxMail(applied.outboxId, 1);
+      if (!applied.applied) {
+        // Überholter, fremder oder uneindeutiger Beleg: keine Rechte und keine Zähler.
+        settled = true;
+        break;
+      }
+      if (state.status === "canceled") {
+        result.canceled += 1;
+      } else if (applied.confirmed) {
+        result.updated += 1;
+      }
+      settled = true;
+      break;
     }
-    if (state.status === "canceled") {
-      result.canceled += 1;
-    } else if (applied.confirmed) {
-      result.updated += 1;
-    }
+    if (!settled) result.failed += 1;
   }
 
   run(

@@ -134,10 +134,33 @@ test("an active Amazon subscription blocks a second web checkout", async () => {
 test("one Amazon customer cannot hold premium on two accounts", () => {
   seedUser("user-five");
   seedUser("user-six");
-  grant("user-five", "amazon-customer-shared");
+  const first = grant("user-five", "amazon-customer-shared");
+  const beforeOutbox = get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c;
 
-  assert.throws(() => grant("user-six", "amazon-customer-shared"), /UNIQUE|constraint/i);
+  const second = receipt({ receiptId: "receipt-second-account", renewalDate: now + 40 * DAY });
+  const outcome = applyVerifiedReceiptDecision({
+    userId: "user-six",
+    appUserId: "amazon-customer-shared",
+    receipt: second,
+    state: receiptState(second, now),
+    rawResponse: null,
+  });
+  assert.deepEqual(outcome, {
+    applied: false,
+    confirmed: false,
+    reason: "amazon_account_conflict",
+    outboxId: null,
+  });
+  assert.equal(getReceipt(second.receiptId), null, "the conflict rolls the receipt audit back");
+  assert.equal(getSubscription("user-six"), null);
+  assert.equal(getReceipt(first.receiptId)?.user_id, "user-five");
   assert.equal(subscriptionView("user-six").premiumActive, false);
+  assert.equal(subscriptionView("user-five").premiumActive, true);
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c, beforeOutbox);
+  const unique = get<{ sql: string }>(
+    `SELECT sql FROM sqlite_master WHERE name = 'idx_subs_amazon_customer'`,
+  );
+  assert.match(unique?.sql ?? "", /UNIQUE/i, "the database UNIQUE guard stays in place");
 });
 
 test("an obsolete receipt cannot cancel or bump a newer active binding", () => {

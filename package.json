@@ -39,7 +39,7 @@
     "test:checker-cli": "node --test scripts/checker-cli.test.mjs",
     "test:job-names": "node --test scripts/check-job-names.test.mjs",
     "test:deploy-environment": "node --test scripts/check-deploy-environment.test.mjs",
-    "test:db-migration": "node --test scripts/db-migration.test.mjs",
+    "test:db-migration": "node --test scripts/db-migration.test.mjs scripts/wp03-amazon-migration.test.mjs",
     "test:amazon-iap": "node --experimental-strip-types --test src/lib/amazon-iap.test.ts src/lib/amazon-subscriptions.test.ts src/lib/amazon-rtn.test.ts src/lib/amazon-sync.test.ts",
     "test:progress": "node --experimental-strip-types --test src/lib/watch-progress.test.ts",
     "test:entitlements": "node --experimental-strip-types --import ./scripts/register-ts-extensions.mjs --test src/lib/entitlements.test.ts src/lib/pricing.test.ts src/lib/flags.test.ts",

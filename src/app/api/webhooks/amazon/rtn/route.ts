@@ -13,6 +13,7 @@ import {
 import {
   applyCanceledReceiptDecision,
   applyVerifiedReceiptDecision,
+  captureReceiptBinding,
   getReceipt,
   hasNotificationEvent,
   recordNotificationEvent,
@@ -25,6 +26,8 @@ import { BODY_LIMITS, readBodyText } from "@/lib/http-limits";
 import { deliverOutboxMail } from "@/lib/mail";
 
 export const runtime = "nodejs";
+
+const MAX_VERIFY_ATTEMPTS = 3;
 
 /**
  * Amazon Real-Time Notifications (SNS) for IAP. The notification only triggers
@@ -103,70 +106,101 @@ export async function POST(request: Request) {
     return json({ ok: true, duplicate: true });
   }
 
-  const row = getReceipt(message.receiptId);
-  if (!row) {
-    console.warn("amazon rtn for an unknown receipt");
-    return json({ ok: true, ignored: true });
-  }
+  for (let attempt = 0; attempt < MAX_VERIFY_ATTEMPTS; attempt += 1) {
+    if (hasNotificationEvent(eventId)) return json({ ok: true, duplicate: true });
+    const row = getReceipt(message.receiptId);
+    if (!row) {
+      console.warn("amazon rtn for an unknown receipt");
+      return json({ ok: true, ignored: true });
+    }
 
-  const result = await verifyReceipt({
-    baseUrl: env.billing.amazonRvsBase,
-    sandbox: env.billing.amazonRvsSandbox,
-    sharedSecret: env.billing.amazonRvsSharedSecret,
-    appUserId: row.app_user_id,
-    receiptId: row.receipt_id,
-    expectedProductId: row.product_id,
-  });
+    const binding = captureReceiptBinding(row.user_id);
+    const result = await verifyReceipt({
+      baseUrl: env.billing.amazonRvsBase,
+      sandbox: env.billing.amazonRvsSandbox,
+      sharedSecret: env.billing.amazonRvsSharedSecret,
+      appUserId: row.app_user_id,
+      receiptId: row.receipt_id,
+      expectedProductId: row.product_id,
+    });
 
-  if (!result.ok) {
-    if (result.code === "canceled") {
-      const committed = transaction(() => {
-        if (hasNotificationEvent(eventId)) return null;
-        const outcome = applyCanceledReceiptDecision({
+    if (!result.ok) {
+      if (result.code === "canceled") {
+        const committed = transaction(
+          ():
+            | { kind: "duplicate" }
+            | { kind: "stale" }
+            | { kind: "applied"; outcome: ReceiptApplyResult } => {
+            if (hasNotificationEvent(eventId)) return { kind: "duplicate" };
+            const outcome = applyCanceledReceiptDecision({
+              userId: row.user_id,
+              receiptId: row.receipt_id,
+              appUserId: row.app_user_id,
+              binding,
+            });
+            if (outcome.reason === "stale_binding") return { kind: "stale" };
+            recordNotificationEvent(row.user_id, eventId, {
+              notificationType: message.notificationType,
+              receiptId: row.receipt_id,
+              messageId: envelope.messageId,
+              topicArn: envelope.topicArn,
+            });
+            return { kind: "applied", outcome };
+          },
+        );
+        if (committed.kind === "duplicate") return json({ ok: true, duplicate: true });
+        if (committed.kind === "stale") continue;
+        await deliverOutboxMail(committed.outcome.outboxId, 1);
+        return json({ ok: true, status: "canceled" });
+      }
+      // 200 on purpose: a permanently invalid receipt must not make SNS retry for
+      // hours. A temporary provider error stays unrecorded so the retry can work.
+      console.warn("amazon rtn could not be verified", result.code);
+      return json({ ok: true, ignored: true, reason: result.code });
+    }
+
+    const state = receiptState(result.receipt);
+    const committed = transaction(
+      ():
+        | { kind: "duplicate" }
+        | { kind: "stale" }
+        | { kind: "applied"; outcome: ReceiptApplyResult } => {
+        if (hasNotificationEvent(eventId)) return { kind: "duplicate" };
+        const outcome = applyVerifiedReceiptDecision({
           userId: row.user_id,
-          receiptId: row.receipt_id,
           appUserId: row.app_user_id,
+          receipt: result.receipt,
+          state,
+          rawResponse: null,
+          binding,
         });
+        if (outcome.reason === "stale_binding") return { kind: "stale" };
         recordNotificationEvent(row.user_id, eventId, {
           notificationType: message.notificationType,
           receiptId: row.receipt_id,
           messageId: envelope.messageId,
           topicArn: envelope.topicArn,
         });
-        return outcome;
-      });
-      if (!committed) return json({ ok: true, duplicate: true });
-      await deliverOutboxMail(committed.outboxId, 1);
-      return json({ ok: true, status: "canceled" });
-    }
-    // 200 on purpose: a permanently invalid receipt must not make SNS retry for
-    // hours. A temporary provider error stays unrecorded so the retry can work.
-    console.warn("amazon rtn could not be verified", result.code);
-    return json({ ok: true, ignored: true, reason: result.code });
+        return { kind: "applied", outcome };
+      },
+    );
+    if (committed.kind === "duplicate") return json({ ok: true, duplicate: true });
+    if (committed.kind === "stale") continue;
+    await deliverOutboxMail(committed.outcome.outboxId, 1);
+
+    return json({ ok: true, status: state.status });
   }
 
-  const state = receiptState(result.receipt);
-  const committed = transaction((): { duplicate: true } | { duplicate: false; outcome: ReceiptApplyResult } => {
-    if (hasNotificationEvent(eventId)) return { duplicate: true };
-    const outcome = applyVerifiedReceiptDecision({
-      userId: row.user_id,
-      appUserId: row.app_user_id,
-      receipt: result.receipt,
-      state,
-      rawResponse: null,
-    });
-    recordNotificationEvent(row.user_id, eventId, {
-      notificationType: message.notificationType,
-      receiptId: row.receipt_id,
-      messageId: envelope.messageId,
-      topicArn: envelope.topicArn,
-    });
-    return { duplicate: false, outcome };
-  });
-  if (committed.duplicate) return json({ ok: true, duplicate: true });
-  await deliverOutboxMail(committed.outcome.outboxId, 1);
-
-  return json({ ok: true, status: state.status });
+  // Ungeklaert: kein Erledigt-Marker, damit SNS die Nachricht erneut zustellen kann.
+  return json(
+    {
+      error: {
+        code: "provider_busy",
+        message: "Der Abo-Zustand wurde gleichzeitig geändert. Bitte versuche es erneut.",
+      },
+    },
+    { status: 503, headers: { "retry-after": "2" } },
+  );
 }
 
 async function fetchSigningCertificate(url: string): Promise<string | null> {

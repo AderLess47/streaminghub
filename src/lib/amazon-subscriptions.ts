@@ -61,7 +61,23 @@ export type ReceiptApplyReason =
   | "another_receipt_active"
   | "amazon_account_conflict"
   | "legacy_ambiguous"
-  | "obsolete_receipt";
+  | "obsolete_receipt"
+  | "stale_binding";
+
+export type ReceiptBindingSnapshot = {
+  stateVersion: number | null;
+};
+
+export function captureReceiptBinding(userId: string): ReceiptBindingSnapshot {
+  const current = getSubscription(userId);
+  return { stateVersion: current ? (current.state_version ?? 0) : null };
+}
+
+function bindingStillCurrent(userId: string, expected: ReceiptBindingSnapshot): boolean {
+  const current = getSubscription(userId);
+  const version = current ? (current.state_version ?? 0) : null;
+  return version === expected.stateVersion;
+}
 
 export type ReceiptApplyResult = {
   /** Die Berechtigung wurde tatsächlich geschrieben/beendet. */
@@ -210,8 +226,11 @@ function customerUsedByOtherUser(userId: string, appUserId: string): boolean {
   );
 }
 
-function throwUniqueCustomerConflict(): never {
-  throw new Error("UNIQUE constraint failed: subscriptions.provider_customer_id");
+class AmazonAccountConflictRollback extends Error {
+  constructor() {
+    super("amazon account conflict");
+    this.name = "AmazonAccountConflictRollback";
+  }
 }
 
 function amazonReceiptIdsOfUser(userId: string): string[] {
@@ -420,9 +439,15 @@ export function applyVerifiedReceiptDecision(params: {
   receipt: AmazonReceipt;
   state: SubscriptionState;
   rawResponse: string | null;
+  /** Stand vor dem RVS-Aufruf; verhindert, dass eine verspaetete Antwort neuere Daten ueberschreibt. */
+  binding?: ReceiptBindingSnapshot;
 }): ReceiptApplyResult {
   const { receipt, state } = params;
-  return transaction(() => {
+  const decide = (): ReceiptApplyResult => transaction(() => {
+    if (params.binding && !bindingStillCurrent(params.userId, params.binding)) {
+      return { applied: false, confirmed: false, reason: "stale_binding", outboxId: null };
+    }
+
     const existing = getReceipt(receipt.receiptId);
     if (
       existing &&
@@ -489,7 +514,8 @@ export function applyVerifiedReceiptDecision(params: {
     }
 
     if (customerUsedByOtherUser(params.userId, params.appUserId)) {
-      throwUniqueCustomerConflict();
+      // Rollback fuer den konkreten Kontokonflikt; andere DB-Fehler bleiben sichtbar.
+      throw new AmazonAccountConflictRollback();
     }
 
     let activeCurrent = current;
@@ -518,6 +544,15 @@ export function applyVerifiedReceiptDecision(params: {
     }
     return { applied: true, confirmed: true, reason: "applied", outboxId: null };
   });
+
+  try {
+    return decide();
+  } catch (error) {
+    if (error instanceof AmazonAccountConflictRollback) {
+      return { applied: false, confirmed: false, reason: "amazon_account_conflict", outboxId: null };
+    }
+    throw error;
+  }
 }
 
 /** Bisherige Schnittstelle: liefert nur die eventuell erzeugte Outbox-ID. */
@@ -541,8 +576,13 @@ export function applyCanceledReceiptDecision(params: {
   userId: string;
   receiptId: string;
   appUserId?: string;
+  binding?: ReceiptBindingSnapshot;
 }): ReceiptApplyResult {
   return transaction(() => {
+    if (params.binding && !bindingStillCurrent(params.userId, params.binding)) {
+      return { applied: false, confirmed: false, reason: "stale_binding", outboxId: null };
+    }
+
     const row = get<ReceiptRow>(
       `SELECT * FROM iap_receipts WHERE provider = 'amazon' AND receipt_id = ?`,
       params.receiptId,

@@ -10,7 +10,7 @@ const databasePath = path.join(os.tmpdir(), `streaminghub-amazon-sync-${process.
 process.env.DATABASE_PATH = databasePath;
 process.env.APP_URL = "http://localhost:3000";
 
-const { get, nowIso, run } = await import("./db.ts");
+const { all, get, nowIso, run } = await import("./db.ts");
 const { receiptState } = await import("./amazon-iap.ts");
 const { applyVerifiedReceipt, subscriptionView } = await import("./amazon-subscriptions.ts");
 const { selectDueReceipts, syncAmazonReceipts } = await import("./amazon-sync.ts");
@@ -61,7 +61,7 @@ function grant(userId: string, appUserId: string, overrides: Partial<AmazonRecei
 
 // Every test starts from an empty schema so due-receipt queries stay predictable.
 beforeEach(() => {
-  for (const table of ["iap_receipts", "subscription_events", "subscriptions", "users"]) {
+  for (const table of ["outbox_emails", "iap_receipts", "subscription_events", "subscriptions", "users"]) {
     run(`DELETE FROM ${table}`);
   }
 });
@@ -126,6 +126,116 @@ test("sync counts failed verifications and keeps the current state", async () =>
 
   assert.deepEqual(result, { checked: 1, updated: 0, canceled: 0, failed: 1 });
   assert.equal(subscriptionView("sync-five").premiumActive, true);
+});
+
+test("sync does not let a late RVS answer overwrite a newer state", async () => {
+  seedUser("sync-stale-active");
+  const value = grant("sync-stale-active", "amazon-sync-stale-active", {
+    receiptId: "receipt-sync-stale-active",
+    renewalDate: now + DAY,
+  });
+  const newer = now + 60 * DAY;
+  const older = now + 45 * DAY;
+  let calls = 0;
+
+  await syncAmazonReceipts({
+    now,
+    verify: async () => {
+      calls += 1;
+      if (calls === 1) {
+        grant("sync-stale-active", "amazon-sync-stale-active", {
+          receiptId: value.receiptId,
+          renewalDate: newer,
+        });
+        return { ok: true, receipt: { ...value, renewalDate: older } };
+      }
+      return { ok: true, receipt: { ...value, renewalDate: newer } };
+    },
+  });
+
+  assert.equal(calls, 2, "a stale verification result is re-verified");
+  assert.equal(subscriptionView("sync-stale-active").currentPeriodEnd, new Date(newer).toISOString());
+  assert.equal(
+    get<{ renewal_date: string }>(`SELECT renewal_date FROM iap_receipts WHERE receipt_id = ?`, value.receiptId)?.renewal_date,
+    new Date(newer).toISOString(),
+  );
+});
+
+test("sync does not let a late cancellation end a newer state", async () => {
+  seedUser("sync-stale-cancel");
+  const value = grant("sync-stale-cancel", "amazon-sync-stale-cancel", {
+    receiptId: "receipt-sync-stale-cancel",
+    renewalDate: now + DAY,
+  });
+  const newer = now + 60 * DAY;
+  let calls = 0;
+
+  await syncAmazonReceipts({
+    now,
+    verify: async () => {
+      calls += 1;
+      if (calls === 1) {
+        grant("sync-stale-cancel", "amazon-sync-stale-cancel", {
+          receiptId: value.receiptId,
+          renewalDate: newer,
+        });
+        return { ok: false, code: "canceled" };
+      }
+      return { ok: true, receipt: { ...value, renewalDate: newer } };
+    },
+  });
+
+  assert.equal(calls, 2, "a stale cancellation is re-verified");
+  assert.equal(subscriptionView("sync-stale-cancel").status, "active");
+  assert.equal(subscriptionView("sync-stale-cancel").currentPeriodEnd, new Date(newer).toISOString());
+  assert.equal(all<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)[0].c, 0);
+});
+
+test("sync reports an Amazon account conflict without an uncaught error", async () => {
+  seedUser("sync-owner");
+  seedUser("sync-conflict");
+  grant("sync-owner", "amazon-sync-shared", {
+    receiptId: "receipt-sync-owner",
+    renewalDate: now + 30 * DAY,
+  });
+  const at = nowIso();
+  run(
+    `INSERT INTO iap_receipts (id, user_id, provider, receipt_id, app_user_id, product_id, product_type,
+       status, auto_renewing, purchase_date, renewal_date, verified_at, created_at)
+     VALUES ('row-sync-conflict', 'sync-conflict', 'amazon', 'receipt-sync-conflict', 'amazon-sync-shared',
+       'premium_monthly', 'SUBSCRIPTION', 'active', 0, ?, ?, ?, ?)`,
+    new Date(now - 32 * DAY).toISOString(),
+    new Date(now + DAY).toISOString(),
+    at,
+    at,
+  );
+  const before = get<{ status: string; app_user_id: string }>(
+    `SELECT status, app_user_id FROM iap_receipts WHERE receipt_id = 'receipt-sync-conflict'`,
+  );
+
+  const result = await syncAmazonReceipts({
+    now,
+    verify: async () => ({
+      ok: true,
+      receipt: receipt({
+        receiptId: "receipt-sync-conflict",
+        renewalDate: now + 30 * DAY,
+      }),
+    }),
+  });
+
+  assert.equal(result.updated, 0, "a conflict does not grant the second account");
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM subscriptions WHERE user_id = 'sync-conflict'`)?.c, 0);
+  assert.equal(subscriptionView("sync-conflict").premiumActive, false);
+  assert.equal(subscriptionView("sync-owner").premiumActive, true);
+  assert.deepEqual(
+    get<{ status: string; app_user_id: string }>(
+      `SELECT status, app_user_id FROM iap_receipts WHERE receipt_id = 'receipt-sync-conflict'`,
+    ),
+    before,
+    "the conflict rolls the receipt audit back",
+  );
+  assert.equal(all<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)[0].c, 0);
 });
 
 test("a sync run records its summary once", async () => {
