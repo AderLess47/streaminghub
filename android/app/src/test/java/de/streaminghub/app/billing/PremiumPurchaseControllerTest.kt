@@ -337,4 +337,65 @@ class PremiumPurchaseControllerTest {
         override suspend fun restore(sku: String): BillingOutcome = throw IllegalStateException(message)
         override suspend fun acknowledge(receiptId: String) = Unit
     }
+
+    @Test
+    fun `general account premium without receipt confirmation grants nothing`() = runBlocking {
+        val billing = FakeBilling()
+        var submitCalls = 0
+        val subject = controller(
+            billing = billing,
+            submit = {
+                submitCalls += 1
+                SubmissionResult(
+                    premiumActive = true,
+                    currentPeriodEnd = "2027-01-01T00:00:00.000Z",
+                    message = "Der Kaufbeleg wurde vom Server nicht bestätigt.",
+                    receiptConfirmed = false,
+                )
+            },
+        )
+
+        subject.purchase()
+
+        assertEquals(1, submitCalls)
+        assertNull(billing.acknowledgedReceipt)
+        assertEquals(
+            PremiumBillingState.Error("Der Kaufbeleg wurde vom Server nicht bestätigt."),
+            subject.state.value,
+        )
+    }
+
+    @Test
+    fun `a confirmed purchase submits and acknowledges exactly once`() = runBlocking {
+        val billing = FakeBilling()
+        var submitCalls = 0
+        var acknowledgeCalls = 0
+        val countingBilling = object : PremiumBilling by billing {
+            override suspend fun acknowledge(receiptId: String) {
+                acknowledgeCalls += 1
+                billing.acknowledge(receiptId)
+            }
+        }
+        val subject = controller(
+            billing = countingBilling,
+            submit = {
+                submitCalls += 1
+                SubmissionResult(
+                    premiumActive = true,
+                    currentPeriodEnd = "2027-01-01T00:00:00.000Z",
+                    receiptConfirmed = true,
+                )
+            },
+        )
+
+        subject.purchase()
+
+        assertEquals(1, submitCalls)
+        assertEquals(1, acknowledgeCalls)
+        assertEquals("receipt-1", billing.acknowledgedReceipt)
+        assertEquals(
+            PremiumBillingState.Active("2027-01-01T00:00:00.000Z"),
+            subject.state.value,
+        )
+    }
 }

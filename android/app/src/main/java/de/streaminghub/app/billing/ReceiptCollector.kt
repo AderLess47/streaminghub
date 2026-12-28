@@ -7,10 +7,17 @@ package de.streaminghub.app.billing
  * weitere Seiten folgen. Nach [MAX_PAGES] Seiten bricht die Schleife ab: ein
  * Restore soll nicht unbegrenzt Store-Anfragen absetzen, nur weil eine Seite
  * das gesuchte Produkt nicht enthält.
+ *
+ * WP03-06: Eine erfolglose Seite, ein fehlender Benutzer und ein Abbruch am
+ * Seitenlimit mit `hasMore` sind ausdrückliche Fehler, keine leere Historie.
+ * Stornierte Altbelege derselben SKU werden übersprungen; bei mehreren gültigen
+ * Belegen gewinnt der jüngste Kauf.
  */
 internal data class StoreReceipt(
     val receiptId: String,
     val productId: String,
+    val canceled: Boolean = false,
+    val purchaseDate: Long? = null,
 )
 
 internal data class ReceiptPage(
@@ -39,18 +46,36 @@ internal class ReceiptCollector(
     var failure: String? = null
         private set
 
-    /** Nimmt eine Seite auf und sagt, ob noch eine weitere angefordert werden soll. */
+    /** Nimmt eine Seite auf und wählt den jüngsten nicht stornierten Beleg der SKU. */
     fun accept(page: List<StoreReceipt>): Boolean {
         pages += 1
-        if (receipt == null && page.isNotEmpty()) {
-            receipt = page.firstOrNull { it.productId == sku }
-        }
+        page.asSequence()
+            .filter { it.productId == sku && !it.canceled }
+            .forEach { candidate ->
+                val current = receipt
+                if (current == null || isNewer(candidate, current)) {
+                    receipt = candidate
+                }
+            }
         return receipt == null && pages < maxPages
     }
 
-    /** Wie [accept], aber zusätzlich an `hasMore()` der Store-Antwort gebunden. */
-    fun acceptMore(hasMore: Boolean, page: List<StoreReceipt>): Boolean =
-        accept(page) && hasMore
+    /**
+     * Wie [accept], aber zusätzlich an `hasMore()` der Store-Antwort gebunden.
+     * Ein Treffer beendet die Suche. Ohne Treffer und mit `hasMore` am
+     * Seitenlimit ist die Historie unvollständig – das wird als Fehler
+     * gemeldet und nie als „keine Käufe“ ausgegeben.
+     */
+    fun acceptMore(hasMore: Boolean, page: List<StoreReceipt>): Boolean {
+        accept(page)
+        if (receipt != null) return false
+        if (!hasMore) return false
+        if (pages >= maxPages) {
+            if (failure == null) failure = ERROR_INCOMPLETE_HISTORY
+            return false
+        }
+        return true
+    }
 
     /**
      * Blättert die Kaufhistorie bis zum Treffer, bis `hasMore` false ist oder bis
@@ -68,11 +93,20 @@ internal class ReceiptCollector(
         var reset = true
         while (true) {
             val page = fetchPage(reset) ?: return false
-            if (!page.successful) return true
+            if (!page.successful) {
+                failure = ERROR_STORE_FAILED
+                return true
+            }
             if (!bindUser(page.appUserId)) return true
             if (!acceptMore(page.hasMore, page.receipts)) return true
             reset = false
         }
+    }
+
+    private fun isNewer(candidate: StoreReceipt, current: StoreReceipt): Boolean {
+        val candidateDate = candidate.purchaseDate ?: Long.MIN_VALUE
+        val currentDate = current.purchaseDate ?: Long.MIN_VALUE
+        return candidateDate > currentDate
     }
 
     private fun bindUser(userId: String): Boolean {
@@ -95,13 +129,18 @@ internal class ReceiptCollector(
         const val MAX_PAGES = 10
         const val ERROR_MISSING_APP_USER_ID = "Amazon hat keine Kundennummer geliefert."
         const val ERROR_APP_USER_ID_CHANGED = "Amazon hat eine andere Kundennummer geliefert."
+        const val ERROR_STORE_FAILED = "Amazon konnte die Kaufhistorie nicht laden. Bitte versuche es erneut."
+        const val ERROR_INCOMPLETE_HISTORY =
+            "Amazon hat nicht die gesamte Kaufhistorie geliefert. Bitte versuche es erneut."
     }
 }
 
 /**
  * Bildet aus einem abgeschlossenen Abruf das Ergebnis für den Controller.
- * Ein fehlendes oder wechselndes Amazon-Konto ergibt einen expliziten Fehler
- * und niemals einen Kaufbeleg.
+ * Ein fehlendes oder wechselndes Amazon-Konto, eine fehlgeschlagene Seite oder
+ * eine unvollständige Suche ergibt einen expliziten Fehler und niemals einen
+ * Kaufbeleg. Nur eine vollständig gelesene Historie ohne Treffer ergibt
+ * [BillingOutcome.Unavailable] und damit den Server-Refresh.
  */
 internal fun ReceiptCollector.restoreOutcome(answered: Boolean): BillingOutcome {
     if (!answered) return BillingOutcome.Failed(BILLING_NO_ANSWER)

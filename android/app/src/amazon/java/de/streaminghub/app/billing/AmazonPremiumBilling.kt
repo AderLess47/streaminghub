@@ -9,6 +9,8 @@ import com.amazon.device.iap.model.PurchaseResponse
 import com.amazon.device.iap.model.PurchaseUpdatesResponse
 import com.amazon.device.iap.model.UserDataResponse
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -26,6 +28,7 @@ class AmazonPremiumBilling(context: Context) : PremiumBilling {
     private val productDataSlot = SdkRequestSlot<ProductDataResponse>()
     private val purchaseSlot = SdkRequestSlot<PurchaseResponse>()
     private val updatesSlot = SdkRequestSlot<PurchaseUpdatesResponse>()
+    private val requestLock = Mutex()
 
     private val listener = object : PurchasingListener {
         override fun onUserDataResponse(response: UserDataResponse) = Unit
@@ -47,32 +50,32 @@ class AmazonPremiumBilling(context: Context) : PremiumBilling {
         PurchasingService.registerListener(appContext, listener)
     }
 
-    override suspend fun offer(sku: String): PremiumOffer {
+    override suspend fun offer(sku: String): PremiumOffer = requestLock.withLock {
         val response = requestProductData(setOf(sku))
-            ?: return PremiumOffer(sku, displayPrice = null, available = false)
+            ?: return@withLock PremiumOffer(sku, displayPrice = null, available = false)
         if (response.requestStatus?.name != STATUS_SUCCESSFUL) {
-            return PremiumOffer(sku, displayPrice = null, available = false)
+            return@withLock PremiumOffer(sku, displayPrice = null, available = false)
         }
         val product = response.productData?.get(sku)
-            ?: return PremiumOffer(sku, displayPrice = null, available = false)
-        return PremiumOffer(sku, displayPrice = product.price, available = true)
+            ?: return@withLock PremiumOffer(sku, displayPrice = null, available = false)
+        PremiumOffer(sku, displayPrice = product.price, available = true)
     }
 
-    override suspend fun purchase(sku: String): BillingOutcome {
+    override suspend fun purchase(sku: String): BillingOutcome = requestLock.withLock {
         val deferred = purchaseSlot.start()
-        return try {
+        try {
             val requestId = idOf(PurchasingService.purchase(sku))
-                ?: return BillingOutcome.Failed(BILLING_NO_ANSWER)
+                ?: return@withLock BillingOutcome.Failed(BILLING_NO_ANSWER)
             purchaseSlot.bind(deferred, requestId)
             val response = withTimeoutOrNull(TIMEOUT_MS) { deferred.await() }
-                ?: return BillingOutcome.Failed(BILLING_NO_ANSWER)
+                ?: return@withLock BillingOutcome.Failed(BILLING_NO_ANSWER)
             outcomeOf(response)
         } finally {
             purchaseSlot.clear(deferred)
         }
     }
 
-    override suspend fun restore(sku: String): BillingOutcome {
+    override suspend fun restore(sku: String): BillingOutcome = requestLock.withLock {
         // Die erste Anfrage setzt `reset = true` und liefert die vollständige
         // Kaufhistorie; jede Folgeseite setzt `reset = false`. Amazon liefert die
         // Historie seitenweise; [ReceiptCollector] bricht nach einer festen
@@ -88,7 +91,7 @@ class AmazonPremiumBilling(context: Context) : PremiumBilling {
                 receipts = pageOf(response),
             )
         }
-        return collector.restoreOutcome(answered)
+        collector.restoreOutcome(answered)
     }
 
     override suspend fun acknowledge(receiptId: String) {
@@ -112,7 +115,14 @@ class AmazonPremiumBilling(context: Context) : PremiumBilling {
 
     private fun pageOf(response: PurchaseUpdatesResponse): List<StoreReceipt> =
         response.receipts.orEmpty().map { receipt ->
-            StoreReceipt(receiptId = receipt.receiptId, productId = receipt.sku)
+            val cancelDate = receipt.cancelDate
+            val canceled = cancelDate != null && cancelDate.time <= System.currentTimeMillis()
+            StoreReceipt(
+                receiptId = receipt.receiptId,
+                productId = receipt.sku,
+                canceled = canceled,
+                purchaseDate = receipt.purchaseDate?.time,
+            )
         }
 
     private suspend fun requestProductData(skus: Set<String>): ProductDataResponse? {

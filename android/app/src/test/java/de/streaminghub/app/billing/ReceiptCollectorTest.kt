@@ -213,4 +213,77 @@ class ReceiptCollectorTest {
             collector.restoreOutcome(answered),
         )
     }
+
+    @Test
+    fun `an old canceled receipt before a newer valid receipt is skipped`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU)
+
+        val answered = collector.collect {
+            ReceiptPage(
+                successful = true,
+                hasMore = false,
+                appUserId = "A",
+                receipts = listOf(
+                    StoreReceipt("receipt-old", DEFAULT_PREMIUM_SKU, canceled = true, purchaseDate = 100L),
+                    StoreReceipt("receipt-new", DEFAULT_PREMIUM_SKU, canceled = false, purchaseDate = 200L),
+                ),
+            )
+        }
+
+        assertTrue(answered)
+        assertNull(collector.failure)
+        val outcome = collector.restoreOutcome(answered) as BillingOutcome.Purchased
+        assertEquals("receipt-new", outcome.receipt.receiptId)
+    }
+
+    @Test
+    fun `a failed store page is an explicit error and never an empty history`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU)
+
+        val answered = collector.collect {
+            ReceiptPage(successful = false, hasMore = false, appUserId = "A", receipts = emptyList())
+        }
+
+        assertTrue(answered)
+        assertEquals(ReceiptCollector.ERROR_STORE_FAILED, collector.failure)
+        assertEquals(
+            BillingOutcome.Failed(ReceiptCollector.ERROR_STORE_FAILED),
+            collector.restoreOutcome(answered),
+        )
+    }
+
+    @Test
+    fun `reaching the page limit with more pages is an incomplete search error`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU, maxPages = 2)
+
+        val answered = collector.collect {
+            ReceiptPage(
+                successful = true,
+                hasMore = true,
+                appUserId = "A",
+                receipts = listOf(receipt("other", sku = "premium_other")),
+            )
+        }
+
+        assertTrue(answered)
+        assertEquals(2, collector.pages)
+        assertEquals(ReceiptCollector.ERROR_INCOMPLETE_HISTORY, collector.failure)
+        assertEquals(
+            BillingOutcome.Failed(ReceiptCollector.ERROR_INCOMPLETE_HISTORY),
+            collector.restoreOutcome(answered),
+        )
+    }
+
+    @Test
+    fun `a complete empty history falls back to the server refresh`() = runBlocking {
+        val collector = ReceiptCollector(DEFAULT_PREMIUM_SKU)
+
+        val answered = collector.collect {
+            ReceiptPage(successful = true, hasMore = false, appUserId = "A", receipts = emptyList())
+        }
+
+        assertTrue(answered)
+        assertNull(collector.failure)
+        assertEquals(BillingOutcome.Unavailable, collector.restoreOutcome(answered))
+    }
 }

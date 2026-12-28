@@ -1,11 +1,13 @@
 package de.streaminghub.app.billing
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 
 /**
  * Hält höchstens eine laufende SDK-Anfrage und ordnet Antworten über die
- * Request-ID zu. Eine verspätete Antwort einer früheren Anfrage wird
- * verworfen und kann keine neuere Anfrage abschließen.
+ * Request-ID zu. Eine verspätete Antwort einer früheren Anfrage wird verworfen
+ * und kann keine neuere Anfrage abschließen. Ein überlappender neuer Aufruf
+ * beendet die alte offene Anfrage sichtbar, statt unkontrolliert zu werfen.
  */
 internal class SdkRequestSlot<T : Any> {
     private var pending: CompletableDeferred<T>? = null
@@ -13,7 +15,15 @@ internal class SdkRequestSlot<T : Any> {
 
     @Synchronized
     fun start(): CompletableDeferred<T> {
-        check(pending == null) { "An SDK request is already pending." }
+        val previous = pending
+        val previousRequestId = pendingRequestId
+        pending = null
+        pendingRequestId = null
+        if (previous != null && !previous.isCompleted) {
+            previous.cancel(
+                CancellationException("Superseded by a newer SDK request: $previousRequestId"),
+            )
+        }
         val deferred = CompletableDeferred<T>()
         pending = deferred
         pendingRequestId = null

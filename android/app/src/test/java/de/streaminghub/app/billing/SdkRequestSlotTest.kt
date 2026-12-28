@@ -61,4 +61,18 @@ class SdkRequestSlotTest {
         assertTrue(slot.deliver("request-2", "answer"))
         assertEquals("answer", second.await())
     }
+
+    @Test
+    fun `an overlapping new request supersedes the old one visibly`() = runBlocking {
+        val slot = SdkRequestSlot<String>()
+        val first = slot.start()
+        slot.bind(first, "request-1")
+        val second = slot.start()
+        slot.bind(second, "request-2")
+
+        assertTrue(first.isCancelled)
+        assertFalse(slot.deliver("request-1", "late answer"))
+        assertTrue(slot.deliver("request-2", "current answer"))
+        assertEquals("current answer", second.await())
+    }
 }

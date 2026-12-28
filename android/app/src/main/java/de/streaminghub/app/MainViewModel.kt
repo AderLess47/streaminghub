@@ -581,7 +581,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appUserId = receipt.appUserId,
             productId = receipt.productId,
         )
-        return SubmissionResult(state.premiumActive, state.currentPeriodEnd)
+        val confirmed = state.receiptConfirmed && state.premiumActive
+        return SubmissionResult(
+            premiumActive = state.premiumActive,
+            currentPeriodEnd = state.currentPeriodEnd,
+            message = if (confirmed) null else "Der Kaufbeleg wurde vom Server nicht bestätigt.",
+            receiptConfirmed = confirmed,
+        )
     }
 
     private suspend fun refreshAmazonSubscription(): SubmissionResult {
