@@ -7,10 +7,12 @@ import {
   verifyReceipt,
 } from "@/lib/amazon-iap";
 import {
-  applyCanceledReceipt,
-  applyVerifiedReceipt,
+  applyCanceledReceiptDecision,
+  applyVerifiedReceiptDecision,
   getReceipt,
+  isActiveBoundReceipt,
   subscriptionView,
+  type ReceiptApplyReason,
 } from "@/lib/amazon-subscriptions";
 import { logAudit } from "@/lib/audit";
 import { authenticateDevice } from "@/lib/device-auth";
@@ -22,10 +24,43 @@ import { amazonPurchaseSchema } from "@/lib/validation";
 
 export const runtime = "nodejs";
 
+function rejection(reason: ReceiptApplyReason) {
+  if (reason === "other_channel_active") {
+    return apiError(
+      "conflict",
+      "Für dieses Konto ist bereits ein Web-Abo aktiv. Bitte beende es zuerst oder wende dich an den Support.",
+      { reason },
+    );
+  }
+  if (
+    reason === "amazon_account_conflict" ||
+    reason === "owner_mismatch" ||
+    reason === "foreign_receipt"
+  ) {
+    return apiError("conflict", "Dieser Kaufbeleg gehört bereits zu einem anderen Amazon-Konto.", {
+      reason,
+    });
+  }
+  if (
+    reason === "another_receipt_active" ||
+    reason === "legacy_ambiguous" ||
+    reason === "obsolete_receipt"
+  ) {
+    return apiError("conflict", "Für dieses Konto gilt bereits ein anderer Kaufbeleg.", {
+      reason,
+    });
+  }
+  if (reason === "receipt_inactive") {
+    return apiError("invalid_request", AMAZON_ERROR_MESSAGES.canceled, { reason });
+  }
+  return apiError("conflict", "Der Kaufbeleg wurde nicht angenommen.", { reason });
+}
+
 /**
  * Called by the Amazon build after a successful IAP purchase. The receipt is
  * verified with Amazon's RVS before anything is granted – the app never unlocks
- * premium on its own.
+ * premium on its own. Only this exact receipt may confirm the purchase; general
+ * account rights (for example a running trial) never do (WP03-03).
  */
 export async function POST(request: Request) {
   if (!isAmazonIapConfigured()) {
@@ -50,8 +85,19 @@ export async function POST(request: Request) {
   if (known && known.user_id !== auth.userId) {
     return apiError("conflict", "Dieser Kaufbeleg ist bereits mit einem anderen Konto verknüpft.");
   }
-  if (known && isReplayableReceipt(known)) {
-    return json({ ok: true, subscription: subscriptionView(auth.userId) });
+  if (known && known.app_user_id !== appUserId) {
+    return apiError("conflict", "Dieser Kaufbeleg gehört bereits zu einem anderen Amazon-Konto.");
+  }
+  if (
+    known &&
+    isReplayableReceipt(known) &&
+    isActiveBoundReceipt({ userId: auth.userId, receiptId, appUserId })
+  ) {
+    return json({
+      ok: true,
+      receipt: { receiptId, verified: true, active: true },
+      subscription: subscriptionView(auth.userId),
+    });
   }
 
   const result = await verifyReceipt({
@@ -65,9 +111,15 @@ export async function POST(request: Request) {
 
   if (!result.ok) {
     if (result.code === "canceled") {
-      const outboxId = applyCanceledReceipt({ userId: auth.userId, receiptId });
-      await deliverOutboxMail(outboxId, 1);
-      return json({ ok: true, subscription: subscriptionView(auth.userId) });
+      // Eine echte Kündigung des gebundenen Belegs wird verbucht, aber ein Kauf
+      // darf damit niemals bestätigt werden – auch nicht für alte Clients.
+      const outcome = applyCanceledReceiptDecision({
+        userId: auth.userId,
+        receiptId,
+        appUserId,
+      });
+      await deliverOutboxMail(outcome.outboxId, 1);
+      return apiError("invalid_request", AMAZON_ERROR_MESSAGES.canceled, { reason: "canceled" });
     }
     if (result.code === "misconfigured") {
       // RVS 496/497: wrong shared secret or app user id. Log the code only, the
@@ -106,14 +158,18 @@ export async function POST(request: Request) {
   }
 
   const state = receiptState(result.receipt);
-  const outboxId = applyVerifiedReceipt({
+  const outcome = applyVerifiedReceiptDecision({
     userId: auth.userId,
     appUserId,
     receipt: result.receipt,
     state,
     rawResponse: null,
   });
-  await deliverOutboxMail(outboxId, 1);
+  await deliverOutboxMail(outcome.outboxId, 1);
+
+  if (!outcome.confirmed) {
+    return rejection(outcome.reason);
+  }
 
   logAudit({
     action: "subscription.amazon_receipt",
@@ -128,5 +184,9 @@ export async function POST(request: Request) {
     },
   });
 
-  return json({ ok: true, subscription: subscriptionView(auth.userId) });
+  return json({
+    ok: true,
+    receipt: { receiptId: result.receipt.receiptId, verified: true, active: true },
+    subscription: subscriptionView(auth.userId),
+  });
 }

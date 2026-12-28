@@ -57,8 +57,8 @@ function body(overrides: Record<string, unknown> = {}) {
   };
 }
 
-const production = { sandbox: false, expectedProductId: SKU };
-const sandbox = { sandbox: true, expectedProductId: SKU };
+const production = { sandbox: false, expectedProductId: SKU, expectedReceiptId: RECEIPT_ID };
+const sandbox = { sandbox: true, expectedProductId: SKU, expectedReceiptId: RECEIPT_ID };
 
 test("a valid monthly receipt activates premium until the renewal date", () => {
   const parsed = parseRvsResponse(200, body(), production);
@@ -94,6 +94,13 @@ test("test purchases never grant premium in production", () => {
   });
   const accepted = parseRvsResponse(200, body({ testTransaction: true }), sandbox);
   assert.equal(accepted.ok, true);
+});
+
+test("an RVS response for another receipt id is rejected even with the right SKU", () => {
+  const mismatch = parseRvsResponse(200, body({ receiptId: "other-receipt" }), production);
+  assert.deepEqual(mismatch, { ok: false, code: "invalid_receipt" });
+  const match = parseRvsResponse(200, body({ receiptId: RECEIPT_ID }), production);
+  assert.equal(match.ok, true);
 });
 
 test("only the configured subscription SKU is accepted", () => {
@@ -198,6 +205,15 @@ test("conflict rules keep channels deterministic", () => {
       "amazon-user",
     ),
     { ok: true },
+  );
+
+  assert.deepEqual(
+    decideReceiptApplication(
+      { channel: "amazon", status: "canceled", providerCustomerId: "old-amazon-user" },
+      "new-amazon-user",
+    ),
+    { ok: true },
+    "a new Amazon id after the previous subscription ended may replace it",
   );
 });
 

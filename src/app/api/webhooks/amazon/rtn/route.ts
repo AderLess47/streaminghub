@@ -11,12 +11,15 @@ import {
   verifySnsSignature,
 } from "@/lib/amazon-rtn";
 import {
-  applyCanceledReceipt,
-  applyVerifiedReceipt,
+  applyCanceledReceiptDecision,
+  applyVerifiedReceiptDecision,
   getReceipt,
-  hasNotification,
-  recordNotification,
+  hasNotificationEvent,
+  recordNotificationEvent,
+  rtnNotificationKey,
+  type ReceiptApplyResult,
 } from "@/lib/amazon-subscriptions";
+import { transaction } from "@/lib/db";
 import { env, isAmazonIapConfigured } from "@/lib/env";
 import { BODY_LIMITS, readBodyText } from "@/lib/http-limits";
 import { deliverOutboxMail } from "@/lib/mail";
@@ -26,6 +29,8 @@ export const runtime = "nodejs";
 /**
  * Amazon Real-Time Notifications (SNS) for IAP. The notification only triggers
  * a re-verification – RVS keeps deciding what the customer is entitled to.
+ * Deduplication uses the verified SNS identity (Topic + MessageId), not just
+ * notification type + receipt, so later renewals are not swallowed (WP03-05).
  */
 export async function POST(request: Request) {
   if (!isAmazonIapConfigured()) {
@@ -92,8 +97,9 @@ export async function POST(request: Request) {
     return json({ ok: true, ignored: true });
   }
 
-  // SNS retries, so the same event must not be processed twice.
-  if (hasNotification(message.receiptId, message.notificationType)) {
+  const eventId = rtnNotificationKey(envelope.topicArn, envelope.messageId);
+  // SNS retries, so the same signed message must not be processed twice.
+  if (hasNotificationEvent(eventId)) {
     return json({ ok: true, duplicate: true });
   }
 
@@ -114,27 +120,51 @@ export async function POST(request: Request) {
 
   if (!result.ok) {
     if (result.code === "canceled") {
-      const outboxId = applyCanceledReceipt({ userId: row.user_id, receiptId: row.receipt_id });
-      recordNotification(row.user_id, row.receipt_id, message.notificationType);
-      await deliverOutboxMail(outboxId, 1);
+      const committed = transaction(() => {
+        if (hasNotificationEvent(eventId)) return null;
+        const outcome = applyCanceledReceiptDecision({
+          userId: row.user_id,
+          receiptId: row.receipt_id,
+          appUserId: row.app_user_id,
+        });
+        recordNotificationEvent(row.user_id, eventId, {
+          notificationType: message.notificationType,
+          receiptId: row.receipt_id,
+          messageId: envelope.messageId,
+          topicArn: envelope.topicArn,
+        });
+        return outcome;
+      });
+      if (!committed) return json({ ok: true, duplicate: true });
+      await deliverOutboxMail(committed.outboxId, 1);
       return json({ ok: true, status: "canceled" });
     }
     // 200 on purpose: a permanently invalid receipt must not make SNS retry for
-    // hours. The daily sync picks the receipt up again.
+    // hours. A temporary provider error stays unrecorded so the retry can work.
     console.warn("amazon rtn could not be verified", result.code);
     return json({ ok: true, ignored: true, reason: result.code });
   }
 
   const state = receiptState(result.receipt);
-  const outboxId = applyVerifiedReceipt({
-    userId: row.user_id,
-    appUserId: row.app_user_id,
-    receipt: result.receipt,
-    state,
-    rawResponse: null,
+  const committed = transaction((): { duplicate: true } | { duplicate: false; outcome: ReceiptApplyResult } => {
+    if (hasNotificationEvent(eventId)) return { duplicate: true };
+    const outcome = applyVerifiedReceiptDecision({
+      userId: row.user_id,
+      appUserId: row.app_user_id,
+      receipt: result.receipt,
+      state,
+      rawResponse: null,
+    });
+    recordNotificationEvent(row.user_id, eventId, {
+      notificationType: message.notificationType,
+      receiptId: row.receipt_id,
+      messageId: envelope.messageId,
+      topicArn: envelope.topicArn,
+    });
+    return { duplicate: false, outcome };
   });
-  recordNotification(row.user_id, row.receipt_id, message.notificationType);
-  await deliverOutboxMail(outboxId, 1);
+  if (committed.duplicate) return json({ ok: true, duplicate: true });
+  await deliverOutboxMail(committed.outcome.outboxId, 1);
 
   return json({ ok: true, status: state.status });
 }

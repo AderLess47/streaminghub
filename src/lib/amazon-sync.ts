@@ -10,8 +10,8 @@ import {
   type AmazonVerifyResult,
 } from "./amazon-iap";
 import {
-  applyCanceledReceipt,
-  applyVerifiedReceipt,
+  applyCanceledReceiptDecision,
+  applyVerifiedReceiptDecision,
   type ReceiptRow,
 } from "./amazon-subscriptions";
 import { deliverOutboxMail } from "./mail";
@@ -70,9 +70,13 @@ export async function syncAmazonReceipts(options: SyncOptions): Promise<SyncResu
     const outcome = await options.verify(row);
     if (!outcome.ok) {
       if (outcome.code === "canceled") {
-        const outboxId = applyCanceledReceipt({ userId: row.user_id, receiptId: row.receipt_id });
-        await deliverOutboxMail(outboxId, 1);
-        result.canceled += 1;
+        const applied = applyCanceledReceiptDecision({
+          userId: row.user_id,
+          receiptId: row.receipt_id,
+          appUserId: row.app_user_id,
+        });
+        await deliverOutboxMail(applied.outboxId, 1);
+        if (applied.applied) result.canceled += 1;
         continue;
       }
       result.failed += 1;
@@ -80,17 +84,22 @@ export async function syncAmazonReceipts(options: SyncOptions): Promise<SyncResu
     }
 
     const state = receiptState(outcome.receipt, now);
-    const outboxId = applyVerifiedReceipt({
+    const applied = applyVerifiedReceiptDecision({
       userId: row.user_id,
       appUserId: row.app_user_id,
       receipt: outcome.receipt,
       state,
       rawResponse: null,
     });
-    await deliverOutboxMail(outboxId, 1);
+    await deliverOutboxMail(applied.outboxId, 1);
+    if (!applied.applied) {
+      // Überholter, fremder oder uneindeutiger Beleg: nur das Belegprotokoll
+      // wurde aktualisiert, keine Rechte und keine Zähler.
+      continue;
+    }
     if (state.status === "canceled") {
       result.canceled += 1;
-    } else {
+    } else if (applied.confirmed) {
       result.updated += 1;
     }
   }

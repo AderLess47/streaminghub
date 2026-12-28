@@ -11,17 +11,38 @@
  */
 
 import assert from "node:assert/strict";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 
-let rvsMode: "410" | "active" | "expired" = "410";
+let rvsMode: "410" | "active" | "expired" | "error" = "410";
 let rvsCalls = 0;
+let rvsReceiptIdOverride: string | null = null;
+let rvsRenewalDate: number | null = null;
+const rvsDelays = new Map<string, number>();
 const expiredAt = Date.now() - 5_000;
 const future = Date.now() + 30 * 86_400_000;
 
-const server = createServer((request, response) => {
+const originalFetch = globalThis.fetch;
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const certificatePem = publicKey.export({ type: "spki", format: "pem" }).toString();
+globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (url.startsWith("https://sns.eu-west-1.amazonaws.com/")) {
+    return new Response(certificatePem, { status: 200 });
+  }
+  return originalFetch(input, init);
+}) as typeof fetch;
+
+const server = createServer(async (request, response) => {
   rvsCalls += 1;
   const receiptId = decodeURIComponent(request.url?.split("/receiptId/")[1] ?? "unknown");
+  const delay = rvsDelays.get(receiptId) ?? 0;
+  if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+  if (rvsMode === "error") {
+    response.writeHead(500).end();
+    return;
+  }
   if (rvsMode === "410") {
     response.writeHead(410).end();
     return;
@@ -29,12 +50,12 @@ const server = createServer((request, response) => {
   response.writeHead(200, { "content-type": "application/json" });
   response.end(
     JSON.stringify({
-      receiptId,
+      receiptId: rvsReceiptIdOverride ?? receiptId,
       productId: "premium_monthly",
       productType: "SUBSCRIPTION",
       autoRenewing: rvsMode === "active",
       purchaseDate: Date.now() - 31 * 86_400_000,
-      renewalDate: rvsMode === "active" ? future : expiredAt,
+      renewalDate: rvsMode === "active" ? (rvsRenewalDate ?? future) : expiredAt,
     }),
   );
 });
@@ -47,6 +68,7 @@ process.env.AMAZON_IAP_SKU = "premium_monthly";
 process.env.APPLE_IAP_BUNDLE_ID = "org.streaminghub.app";
 process.env.APPLE_IAP_PRODUCT_ID = "premium_monthly";
 process.env.APP_URL = "https://streaminghub.org";
+process.env.AMAZON_RTN_TOPIC_ARN = "arn:aws:sns:eu-west-1:123456789012:streaminghub-iap";
 delete process.env.RESEND_API_KEY;
 
 const { all, nowIso, run } = await import("@/lib/db");
@@ -54,6 +76,7 @@ const { signDeviceToken } = await import("@/lib/device-auth");
 const { POST: appleRefresh } = await import("@/app/api/v1/apple/refresh/route");
 const { POST: amazonRefresh } = await import("@/app/api/v1/amazon/refresh/route");
 const { POST: amazonPurchase } = await import("@/app/api/v1/amazon/purchase/route");
+const { POST: amazonRtn } = await import("@/app/api/webhooks/amazon/rtn/route");
 const { applyVerifiedTransaction } = await import("@/lib/apple-subscriptions");
 const { transactionState } = await import("@/lib/apple-iap");
 const { POST: appleNotifications } = await import("@/app/api/v1/apple/notifications/route");
@@ -457,6 +480,80 @@ function seedAmazon(userId: string, renewalDate: string) {
   );
 }
 
+function resetRvs() {
+  rvsReceiptIdOverride = null;
+  rvsRenewalDate = null;
+  rvsDelays.clear();
+}
+
+function amazonBody(receiptId: string, appUserId: string, productId = "premium_monthly") {
+  return { receiptId, appUserId, productId };
+}
+
+function subscriptionRow(userId: string) {
+  return all<{
+    provider: string;
+    channel: string;
+    status: string;
+    provider_customer_id: string | null;
+    provider_receipt_id: string | null;
+    current_period_end: string | null;
+    state_version: number;
+  }>(
+    `SELECT provider, channel, status, provider_customer_id, provider_receipt_id,
+            current_period_end, state_version
+     FROM subscriptions WHERE user_id = ?`,
+    userId,
+  )[0];
+}
+
+function receiptCount() {
+  return all<{ c: number }>(`SELECT COUNT(*) AS c FROM iap_receipts`)[0].c;
+}
+
+function outboxCount() {
+  return all<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)[0].c;
+}
+
+function snsEnvelope(input: {
+  messageId: string;
+  receiptId: string;
+  appUserId: string;
+  notificationType?: string;
+  timestamp?: string;
+  topicArn?: string;
+}): string {
+  const topicArn = input.topicArn ?? "arn:aws:sns:eu-west-1:123456789012:streaminghub-iap";
+  const timestamp = input.timestamp ?? new Date().toISOString();
+  const message = JSON.stringify({
+    receiptId: input.receiptId,
+    appUserId: input.appUserId,
+    notificationType: input.notificationType ?? "SUBSCRIPTION_RENEWED",
+  });
+  const stringToSign = `${message}\n${input.messageId}\n${timestamp}`;
+  const signature = sign("RSA-SHA256", Buffer.from(stringToSign, "utf8"), privateKey).toString(
+    "base64",
+  );
+  return JSON.stringify({
+    Type: "Notification",
+    MessageId: input.messageId,
+    TopicArn: topicArn,
+    Message: message,
+    Timestamp: timestamp,
+    Signature: signature,
+    SignatureVersion: "2",
+    SigningCertURL: "https://sns.eu-west-1.amazonaws.com/SimpleNotificationService-test.pem",
+  });
+}
+
+function rtnRequest(body: string): Request {
+  return new Request("https://app.example/api/webhooks/amazon/rtn", {
+    method: "POST",
+    headers: { "content-type": "text/plain", host: "app.example" },
+    body,
+  });
+}
+
 await check("amazon/refresh: 410 mailt einmal, Wiederholung nicht", async () => {
   resetDb();
   seedAmazon("amz-expired", new Date(Date.now() - 86_400_000).toISOString());
@@ -569,6 +666,374 @@ await check("amazon/purchase: aktiver Beleg wird ohne RVS wiederholt", async () 
   const replay = (await second.json()) as { subscription: { premiumActive: boolean } };
   assert.equal(replay.subscription.premiumActive, true);
   assert.equal(rvsCalls, callsAfterFirst, "ein aktiver Beleg kommt aus der Datenbank");
+});
+
+/* ---------------------- WP03-02/03/04/05 Regressionen ---------------------- */
+
+await check("amazon/purchase: unbekannter 410-Beleg aendert kein aktives Abo und keine Mail", async () => {
+  resetDb();
+  seedAmazon("case-unknown", new Date(future).toISOString());
+  run("UPDATE subscriptions SET status='active' WHERE user_id='case-unknown'");
+  run("UPDATE iap_receipts SET status='active' WHERE user_id='case-unknown'");
+  const before = subscriptionRow("case-unknown");
+  const beforeMails = mailCount();
+  rvsMode = "410";
+  resetRvs();
+
+  const response = await amazonPurchase(
+    call("/api/v1/amazon/purchase", tokenFor("case-unknown"), amazonBody("different_receipt", "amz-case-unknown")),
+  );
+
+  assert.equal(response.status, 400);
+  const detail = (await response.json()) as { ok?: boolean };
+  assert.notEqual(detail.ok, true, "410 darf keinen Kauf bestaetigen");
+  assert.deepEqual(subscriptionRow("case-unknown"), before);
+  assert.equal(mailCount(), beforeMails);
+});
+
+await check("amazon/refresh: abgelaufener Altbeleg verdraengt kein aktives Web-Abo", async () => {
+  resetDb();
+  seedAmazon("case-web", new Date(expiredAt).toISOString());
+  run(
+    `UPDATE subscriptions SET provider='stripe', channel='web', status='active',
+       provider_subscription_id='current_web', provider_customer_id='cust',
+       current_period_end=? WHERE user_id='case-web'`,
+    new Date(future).toISOString(),
+  );
+  const before = subscriptionRow("case-web");
+  const beforeMails = mailCount();
+  rvsMode = "expired";
+  resetRvs();
+
+  const response = await amazonRefresh(call("/api/v1/amazon/refresh", tokenFor("case-web")));
+  assert.equal(response.status, 200);
+  assert.deepEqual(subscriptionRow("case-web"), before);
+  assert.equal(mailCount(), beforeMails);
+});
+
+await check("amazon/purchase: Trial plus 410 bleibt erhalten und wird eindeutig abgelehnt", async () => {
+  resetDb();
+  seedUser("case-trial");
+  const trialEnd = new Date(future + 5 * 86_400_000).toISOString();
+  run(
+    `INSERT INTO subscriptions (id, user_id, plan, status, channel, provider, trial_ends_at, updated_at, created_at)
+     VALUES ('sub-case-trial', 'case-trial', 'premium', 'none', 'web', 'none', ?, ?, ?)`,
+    trialEnd,
+    nowIso(),
+    nowIso(),
+  );
+  const before = subscriptionRow("case-trial");
+  rvsMode = "410";
+  resetRvs();
+
+  const response = await amazonPurchase(
+    call("/api/v1/amazon/purchase", tokenFor("case-trial"), amazonBody("amz_receipt_trial", "amz-trial")),
+  );
+
+  assert.equal(response.status, 400);
+  const detail = (await response.json()) as { ok?: boolean; subscription?: unknown };
+  assert.notEqual(detail.ok, true);
+  assert.equal(detail.subscription, undefined);
+  assert.deepEqual(subscriptionRow("case-trial"), before);
+  const view = (await (await amazonRefresh(call("/api/v1/amazon/refresh", tokenFor("case-trial")))).json()) as {
+    subscription: { premiumActive: boolean };
+  };
+  assert.equal(view.subscription.premiumActive, true, "der Trial bleibt in der Statusabfrage Premium");
+  assert.equal(mailCount(), 0);
+});
+
+await check("amazon/purchase: abgelaufener 200-Beleg bestaetigt keinen Kauf", async () => {
+  resetDb();
+  seedUser("case-expired");
+  rvsMode = "expired";
+  resetRvs();
+
+  const response = await amazonPurchase(
+    call("/api/v1/amazon/purchase", tokenFor("case-expired"), amazonBody("amz_receipt_expired", "amz-expired")),
+  );
+
+  assert.equal(response.status, 400);
+  const detail = (await response.json()) as { ok?: boolean };
+  assert.notEqual(detail.ok, true);
+  assert.equal(all<{ c: number }>(`SELECT COUNT(*) AS c FROM subscriptions WHERE user_id='case-expired'`)[0].c, 0);
+  assert.equal(all<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)[0].c, 0);
+  assert.equal(all<{ status: string }>(`SELECT status FROM iap_receipts WHERE receipt_id='amz_receipt_expired'`)[0]?.status, "canceled");
+});
+
+await check("amazon/purchase: Replay bestaetigt keinen fremden aktiven Vertrag", async () => {
+  resetDb();
+  seedUser("case-replay-other");
+  rvsMode = "active";
+  resetRvs();
+  const token = tokenFor("case-replay-other");
+  const body = amazonBody("amz_receipt_replay_other", "amz-replay-other");
+  const first = await amazonPurchase(call("/api/v1/amazon/purchase", token, body));
+  assert.equal(first.status, 200);
+
+  run(
+    `UPDATE subscriptions SET provider='stripe', channel='web', status='active',
+       provider_customer_id='web-customer', provider_subscription_id='sub_web',
+       provider_receipt_id=NULL, current_period_end=? WHERE user_id='case-replay-other'`,
+    new Date(future).toISOString(),
+  );
+  const before = subscriptionRow("case-replay-other");
+  const callsBefore = rvsCalls;
+
+  const replay = await amazonPurchase(call("/api/v1/amazon/purchase", token, body));
+  assert.notEqual(replay.status, 200);
+  const detail = (await replay.json()) as { ok?: boolean };
+  assert.notEqual(detail.ok, true);
+  assert.equal(rvsCalls, callsBefore + 1, "ohne aktive Bindung muss RVS erneut gefragt werden");
+  assert.deepEqual(subscriptionRow("case-replay-other"), before);
+  assert.equal(outboxCount(), 0);
+});
+
+await check("amazon/purchase: verspaetete parallele Altantwort verdraengt neuen Beleg nicht", async () => {
+  resetDb();
+  seedUser("case-race");
+  const token = tokenFor("case-race");
+  rvsMode = "active";
+  resetRvs();
+  rvsDelays.set("amz_receipt_old_race", 450);
+
+  const slow = amazonPurchase(
+    call("/api/v1/amazon/purchase", token, amazonBody("amz_receipt_old_race", "amz-race-old")),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const fresh = await amazonPurchase(
+    call("/api/v1/amazon/purchase", token, amazonBody("amz_receipt_new_race", "amz-race-new")),
+  );
+  assert.equal(fresh.status, 200);
+  const afterFresh = subscriptionRow("case-race");
+  assert.equal(afterFresh.provider_receipt_id, "amz_receipt_new_race");
+
+  const old = await slow;
+  assert.notEqual(old.status, 200);
+  assert.deepEqual(subscriptionRow("case-race"), afterFresh);
+  assert.equal(outboxCount(), 0);
+});
+
+await check("amazon: neue Amazon-ID nach Wiederkauf loest beendetes Abo ab", async () => {
+  resetDb();
+  seedUser("case-repurchase");
+  const token = tokenFor("case-repurchase");
+  rvsMode = "active";
+  resetRvs();
+  const first = await amazonPurchase(
+    call("/api/v1/amazon/purchase", token, amazonBody("amz_receipt_repurchase_1", "amz-old-id")),
+  );
+  assert.equal(first.status, 200);
+  rvsMode = "410";
+  await amazonRefresh(call("/api/v1/amazon/refresh", token));
+  assert.equal(subscriptionRow("case-repurchase").status, "canceled");
+
+  rvsMode = "active";
+  const second = await amazonPurchase(
+    call("/api/v1/amazon/purchase", token, amazonBody("amz_receipt_repurchase_2", "amz-new-id")),
+  );
+  assert.equal(second.status, 200);
+  const row = subscriptionRow("case-repurchase");
+  assert.equal(row.provider_customer_id, "amz-new-id");
+  assert.equal(row.provider_receipt_id, "amz_receipt_repurchase_2");
+  assert.equal(row.status, "active");
+});
+
+await check("amazon/refresh: gueltige Verlaengerung aktualisiert Zeitraum ohne Mail", async () => {
+  resetDb();
+  seedUser("case-renew");
+  const token = tokenFor("case-renew");
+  rvsMode = "active";
+  resetRvs();
+  const bought = await amazonPurchase(
+    call("/api/v1/amazon/purchase", token, amazonBody("amz_receipt_renew", "amz-renew")),
+  );
+  assert.equal(bought.status, 200);
+  const before = subscriptionRow("case-renew");
+
+  const later = Date.now() + 60 * 86_400_000;
+  rvsRenewalDate = later;
+  const refreshed = await amazonRefresh(call("/api/v1/amazon/refresh", token));
+  assert.equal(refreshed.status, 200);
+  const after = subscriptionRow("case-renew");
+  assert.equal(after.provider_receipt_id, "amz_receipt_renew");
+  assert.equal(after.current_period_end, new Date(later).toISOString());
+  assert.ok(after.state_version > before.state_version);
+  assert.equal(mailCount(), 0);
+});
+
+await check("amazon/purchase: echte Kuendigung (410) beendet gebundenes Abo, bestaetigt aber keinen Kauf", async () => {
+  resetDb();
+  seedUser("case-cancel");
+  const token = tokenFor("case-cancel");
+  rvsMode = "active";
+  resetRvs();
+  assert.equal(
+    (await amazonPurchase(call("/api/v1/amazon/purchase", token, amazonBody("amz_receipt_cancel", "amz-cancel")))).status,
+    200,
+  );
+  // Ausserhalb des Replay-Fensters muss der Kaufpfad RVS fragen und 410 anwenden.
+  run(
+    "UPDATE iap_receipts SET verified_at = ? WHERE receipt_id = 'amz_receipt_cancel'",
+    new Date(Date.now() - 60 * 60_000).toISOString(),
+  );
+  rvsMode = "410";
+  const canceled = await amazonPurchase(
+    call("/api/v1/amazon/purchase", token, amazonBody("amz_receipt_cancel", "amz-cancel")),
+  );
+  assert.equal(canceled.status, 400);
+  assert.equal(subscriptionRow("case-cancel").status, "canceled");
+  assert.equal(mailCount(), 1);
+});
+
+await check("amazon/purchase: RVS-Antwort mit falscher Beleg-ID hat keine Wirkung", async () => {
+  resetDb();
+  seedUser("case-mismatch");
+  rvsMode = "active";
+  resetRvs();
+  rvsReceiptIdOverride = "other-receipt";
+
+  const response = await amazonPurchase(
+    call("/api/v1/amazon/purchase", tokenFor("case-mismatch"), amazonBody("expected-receipt", "amz-mismatch")),
+  );
+
+  assert.notEqual(response.status, 200);
+  const detail = (await response.json()) as { ok?: boolean };
+  assert.notEqual(detail.ok, true);
+  assert.equal(receiptCount(), 0);
+  assert.equal(all<{ c: number }>(`SELECT COUNT(*) AS c FROM subscriptions`)[0].c, 0);
+  assert.equal(outboxCount(), 0);
+});
+
+await check("amazon RTN: doppelte Nachricht, neue Message-ID mit neuer Periode und Metadaten", async () => {
+  resetDb();
+  seedUser("case-rtn");
+  const token = tokenFor("case-rtn");
+  rvsMode = "active";
+  resetRvs();
+  assert.equal(
+    (await amazonPurchase(call("/api/v1/amazon/purchase", token, amazonBody("amz_receipt_rtn", "amz-rtn")))).status,
+    200,
+  );
+
+  const envelope1 = snsEnvelope({
+    messageId: "msg-1",
+    receiptId: "amz_receipt_rtn",
+    appUserId: "amz-rtn",
+  });
+  const first = await amazonRtn(rtnRequest(envelope1));
+  assert.equal(first.status, 200);
+  assert.equal(((await first.json()) as { duplicate?: boolean }).duplicate, undefined);
+  const callsAfterFirst = rvsCalls;
+
+  const duplicate = await amazonRtn(rtnRequest(envelope1));
+  assert.equal(duplicate.status, 200);
+  assert.equal(((await duplicate.json()) as { duplicate?: boolean }).duplicate, true);
+  assert.equal(rvsCalls, callsAfterFirst, "dieselbe SNS-Nachricht wird vor RVS abgefangen");
+
+  const later = Date.now() + 60 * 86_400_000;
+  rvsRenewalDate = later;
+  const envelope2 = snsEnvelope({
+    messageId: "msg-2",
+    receiptId: "amz_receipt_rtn",
+    appUserId: "amz-rtn",
+  });
+  const renewed = await amazonRtn(rtnRequest(envelope2));
+  assert.equal(renewed.status, 200);
+  assert.equal(rvsCalls, callsAfterFirst + 1, "neue Message-ID wird erneut geprueft");
+  assert.equal(subscriptionRow("case-rtn").current_period_end, new Date(later).toISOString());
+  const events = all<{ provider_event_id: string }>(
+    `SELECT provider_event_id FROM subscription_events WHERE event_type LIKE 'amazon.rtn.%' ORDER BY provider_event_id`,
+  );
+  assert.ok(events.some((row) => row.provider_event_id.includes("msg-1")));
+  assert.ok(events.some((row) => row.provider_event_id.includes("msg-2")));
+});
+
+await check("amazon RTN: temporaerer RVS-Fehler blockiert denselben Retry nicht", async () => {
+  resetDb();
+  seedUser("case-rtn-retry");
+  rvsMode = "active";
+  resetRvs();
+  assert.equal(
+    (await amazonPurchase(
+      call("/api/v1/amazon/purchase", tokenFor("case-rtn-retry"), amazonBody("amz_receipt_rtn_retry", "amz-rtn-retry")),
+    )).status,
+    200,
+  );
+  const envelope = snsEnvelope({
+    messageId: "msg-retry",
+    receiptId: "amz_receipt_rtn_retry",
+    appUserId: "amz-rtn-retry",
+  });
+  rvsMode = "error";
+  const failed = await amazonRtn(rtnRequest(envelope));
+  assert.equal(failed.status, 200);
+  const failedBody = (await failed.json()) as { ignored?: boolean; reason?: string };
+  assert.equal(failedBody.ignored, true);
+  assert.equal(failedBody.reason, "provider_error");
+  assert.equal(
+    all<{ c: number }>(`SELECT COUNT(*) AS c FROM subscription_events WHERE provider_event_id LIKE '%msg-retry'`)[0].c,
+    0,
+  );
+
+  rvsMode = "active";
+  const retried = await amazonRtn(rtnRequest(envelope));
+  assert.equal(retried.status, 200);
+  assert.equal(((await retried.json()) as { duplicate?: boolean }).duplicate, undefined);
+  assert.equal(
+    all<{ c: number }>(`SELECT COUNT(*) AS c FROM subscription_events WHERE provider_event_id LIKE '%msg-retry'`)[0].c,
+    1,
+  );
+});
+
+await check("amazon RTN: parallele Zustellung derselben Nachricht wird fachlich einmal angewendet", async () => {
+  resetDb();
+  seedUser("case-rtn-race");
+  rvsMode = "active";
+  resetRvs();
+  assert.equal(
+    (await amazonPurchase(
+      call("/api/v1/amazon/purchase", tokenFor("case-rtn-race"), amazonBody("amz_receipt_rtn_race", "amz-rtn-race")),
+    )).status,
+    200,
+  );
+  const before = subscriptionRow("case-rtn-race");
+  rvsRenewalDate = Date.now() + 90 * 86_400_000;
+  const envelope = snsEnvelope({
+    messageId: "msg-race",
+    receiptId: "amz_receipt_rtn_race",
+    appUserId: "amz-rtn-race",
+  });
+
+  const [a, b] = await Promise.all([amazonRtn(rtnRequest(envelope)), amazonRtn(rtnRequest(envelope))]);
+  assert.equal(a.status, 200);
+  assert.equal(b.status, 200);
+  const bodies = [
+    (await a.json()) as { duplicate?: boolean },
+    (await b.json()) as { duplicate?: boolean },
+  ];
+  assert.equal(bodies.filter((body) => body.duplicate === true).length, 1);
+  const after = subscriptionRow("case-rtn-race");
+  assert.equal(after.current_period_end, new Date(rvsRenewalDate!).toISOString());
+  assert.equal(after.state_version, before.state_version + 2, "einmal Status und Wasserzeichen");
+  assert.equal(
+    all<{ c: number }>(`SELECT COUNT(*) AS c FROM subscription_events WHERE provider_event_id LIKE '%msg-race'`)[0].c,
+    1,
+  );
+});
+
+await check("amazon RTN: Signaturpruefung bleibt vor jeder Wirkung", async () => {
+  resetDb();
+  seedUser("case-rtn-sig");
+  rvsMode = "active";
+  resetRvs();
+  const body = JSON.parse(
+    snsEnvelope({ messageId: "msg-sig", receiptId: "amz_receipt_sig", appUserId: "amz-sig" }),
+  ) as Record<string, unknown>;
+  body.Signature = "invalid";
+  const response = await amazonRtn(rtnRequest(JSON.stringify(body)));
+  assert.equal(response.status, 403);
+  assert.equal(receiptCount(), 0);
+  assert.equal(outboxCount(), 0);
 });
 
 /* -------------------------------- Ergebnis -------------------------------- */

@@ -1,9 +1,9 @@
 import { apiError, json, tooManyRequests } from "@/lib/api";
 import { AMAZON_ERROR_MESSAGES, receiptState, verifyReceipt } from "@/lib/amazon-iap";
 import {
-  applyCanceledReceipt,
-  applyVerifiedReceipt,
-  getLatestReceipt,
+  applyCanceledReceiptDecision,
+  applyVerifiedReceiptDecision,
+  getCurrentReceipt,
   subscriptionView,
 } from "@/lib/amazon-subscriptions";
 import { authenticateDevice } from "@/lib/device-auth";
@@ -14,8 +14,9 @@ import { rateLimit, rateLimitKey } from "@/lib/rate-limit";
 export const runtime = "nodejs";
 
 /**
- * Pull model for renewals and cancellations: re-verifies the newest receipt of
- * the account with RVS. The app calls this when the settings screen opens.
+ * Pull model for renewals and cancellations: re-verifies the receipt bound to
+ * the account with RVS. A stale historical receipt cannot replace a valid
+ * contract, because the write path re-checks the binding atomically (WP03-02).
  */
 export async function POST(request: Request) {
   if (!isAmazonIapConfigured()) {
@@ -28,7 +29,7 @@ export async function POST(request: Request) {
   const limit = rateLimit(rateLimitKey("amazon:refresh", auth.userId), 30, 600);
   if (!limit.allowed) return tooManyRequests(limit.retryAfterSeconds);
 
-  const row = getLatestReceipt(auth.userId);
+  const row = getCurrentReceipt(auth.userId);
   if (!row) return json({ ok: true, subscription: subscriptionView(auth.userId) });
 
   const result = await verifyReceipt({
@@ -42,8 +43,12 @@ export async function POST(request: Request) {
 
   if (!result.ok) {
     if (result.code === "canceled") {
-      const outboxId = applyCanceledReceipt({ userId: auth.userId, receiptId: row.receipt_id });
-      await deliverOutboxMail(outboxId, 1);
+      const outcome = applyCanceledReceiptDecision({
+        userId: auth.userId,
+        receiptId: row.receipt_id,
+        appUserId: row.app_user_id,
+      });
+      await deliverOutboxMail(outcome.outboxId, 1);
       return json({ ok: true, subscription: subscriptionView(auth.userId) });
     }
     if (result.code === "misconfigured") {
@@ -62,14 +67,14 @@ export async function POST(request: Request) {
   }
 
   const state = receiptState(result.receipt);
-  const outboxId = applyVerifiedReceipt({
+  const outcome = applyVerifiedReceiptDecision({
     userId: auth.userId,
     appUserId: row.app_user_id,
     receipt: result.receipt,
     state,
     rawResponse: null,
   });
-  await deliverOutboxMail(outboxId, 1);
+  await deliverOutboxMail(outcome.outboxId, 1);
 
   return json({ ok: true, subscription: subscriptionView(auth.userId) });
 }
