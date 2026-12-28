@@ -1,7 +1,7 @@
 # Amazon content rating questionnaire: answers
 
 Answers for the **Content rating** step of the Amazon Appstore submission for
-StreamingHub 1.4.0 (build 11). Amazon asks about *Subject Matter* (violence,
+StreamingHub 1.6.0 (build 13). Amazon asks about *Subject Matter* (violence,
 cartoon violence, drugs, nudity, sex, intolerance, profanity, academic) and
 *Additional Information* (account creation/personal data, advertisements,
 gambling, location detection or location-based services), then derives the
@@ -32,7 +32,7 @@ UI text — not streams the user adds.
 | Account creation or other personal information collected | **Yes** | Accounts are created on `streaminghub.org`; pairing a device sends device name, platform, app version and IP. See `privacy-labels.md`. |
 | Advertisements | **No** | No ad SDK, no ad slots, no sponsored entries. Verified: no ads dependency in `android/app/build.gradle.kts`. |
 | Gambling | **No** | No wagering, no simulated gambling, no casino content. |
-| Location detection or location-based services | **No** | App requests no location permission (only `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`). |
+| Location detection or location-based services | **No** | App requests no location permission (only `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, plus the AndroidX-internal non-user `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`). |
 
 ## Bundled demo content (what a reviewer actually sees)
 
@@ -70,12 +70,10 @@ sample data; no broadcaster or programme data is represented.
   CC BY, the rest are vendor test streams. No broadcaster, studio or third-party
   brand is represented.
 - Playlist, EPG and playback progress stay on the device; nothing is uploaded.
-- No in-app purchases and no external purchase links in the app. Premium is sold
-  on the website only, and the app merely shows the status. **Open point:** Amazon
-  requires digital content to be sold through Amazon IAP; confirm with the policy
-  review whether a web-sold subscription that unlocks playback is acceptable, or
-  whether the premium gate must be removed for the Amazon build — see
-  [`../../docs/IAP-AMAZON.md`](../../docs/IAP-AMAZON.md).
+- The Amazon build sells premium inside the app through Amazon In-App Purchasing
+  (SKU `premium_monthly`, monthly subscription); no external purchase links are
+  shown (`PREMIUM_SALES = true`, `PREMIUM_CHANNEL = "amazon"`). The direct build
+  keeps the website checkout. See [`../../docs/IAP-AMAZON.md`](../../docs/IAP-AMAZON.md).
 
 ## Before submitting
 

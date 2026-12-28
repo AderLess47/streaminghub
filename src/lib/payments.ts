@@ -70,6 +70,8 @@ export type Subscription = {
   provider: string;
   provider_customer_id: string | null;
   provider_subscription_id: string | null;
+  /** Wirksamer Beleg (WP03-02); NULL bei Altbeständen ohne eindeutige Bindung. */
+  provider_receipt_id?: string | null;
   current_period_end: string | null;
   cancel_at_period_end: number;
   updated_at: string;

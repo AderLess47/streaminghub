@@ -88,7 +88,7 @@ export function buildVerifyUrl(params: {
 export function parseRvsResponse(
   status: number,
   body: unknown,
-  options: { sandbox: boolean; expectedProductId: string },
+  options: { sandbox: boolean; expectedProductId: string; expectedReceiptId: string },
 ): AmazonVerifyResult {
   if (status === 400) return { ok: false, code: "invalid_receipt" };
   if (status === 410) return { ok: false, code: "canceled" };
@@ -113,6 +113,10 @@ export function parseRvsResponse(
   };
 
   if (!receipt.receiptId) return { ok: false, code: "invalid_receipt" };
+  // WP03-04: Die Antwort muss exakt den angefragten Beleg betreffen.
+  if (!options.expectedReceiptId || receipt.receiptId !== options.expectedReceiptId) {
+    return { ok: false, code: "invalid_receipt" };
+  }
   if (receipt.productType !== "SUBSCRIPTION") return { ok: false, code: "invalid_product" };
   if (receipt.productId !== options.expectedProductId) return { ok: false, code: "invalid_product" };
   // App Tester receipts must never grant a real entitlement.
@@ -189,9 +193,12 @@ export function decideReceiptApplication(
   if (!existing) return { ok: true };
 
   if (existing.channel === "amazon") {
-    if (existing.providerCustomerId && existing.providerCustomerId !== amazonUserId) {
+    const active = existing.status === "active" || existing.status === "past_due";
+    if (active && existing.providerCustomerId && existing.providerCustomerId !== amazonUserId) {
       return { ok: false, code: "receipt_owned_by_other_account" };
     }
+    // Nach dem Ende eines Amazon-Abos darf ein Wiederkauf mit einer neuen
+    // Amazon-ID den beendeten Vertrag ablösen. Ein laufendes Abo bleibt zuerst.
     return { ok: true };
   }
 
@@ -265,6 +272,7 @@ export async function verifyReceipt(options: VerifyReceiptOptions): Promise<Amaz
     return parseRvsResponse(response.status, body, {
       sandbox: options.sandbox,
       expectedProductId: options.expectedProductId,
+      expectedReceiptId: options.receiptId,
     });
   }
 

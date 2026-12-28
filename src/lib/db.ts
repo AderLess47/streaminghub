@@ -221,10 +221,16 @@ function migrateLocked(db: DatabaseSync) {
     ["coupon_id", "TEXT"],
     ["retention_outcome", "TEXT"],
     ["retention_decided_at", "TEXT"],
+    ["provider_receipt_id", "TEXT"],
   ];
   for (const [name, definition] of subscriptionAdditions) {
     addColumn(db, "subscriptions", name, definition);
   }
+  // WP03-02: additive Belegbindung; Altbestände ohne eindeutige Bindung
+  // bleiben unverändert NULL und werden nicht still repariert.
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_subscriptions_receipt ON subscriptions(provider, provider_receipt_id)",
+  );
 
   migratePaymentEventsLocked(db);
 

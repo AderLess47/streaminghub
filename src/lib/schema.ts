@@ -122,6 +122,9 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   provider TEXT NOT NULL DEFAULT 'none',
   provider_customer_id TEXT,
   provider_subscription_id TEXT,
+  -- Maßgeblicher Beleg der wirksamen Berechtigung (WP03-02). Altbestände
+  -- bleiben NULL, bis ein eindeutiger, geprüfter Beleg den Vertrag bindet.
+  provider_receipt_id TEXT,
   current_period_end TEXT,
   cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
   -- Tarif, Abrechnung und Trial. Der Status bleibt davon unberührt; ein Trial

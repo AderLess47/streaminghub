@@ -1,7 +1,7 @@
 # Amazon listing: English copy
 
 English version of the Amazon Appstore listing for StreamingHub
-(`de.streaminghub.app`, version 1.4.0). Keep it in sync with
+(`de.streaminghub.app`, version 1.6.0). Keep it in sync with
 [`listing.md`](listing.md); the German file stays the reference for wording and
 legal statements. Plain text only, no HTML.
 
@@ -9,7 +9,7 @@ legal statements. Plain text only, no HTML.
 | --- | --- | --- |
 | Display title | 80 characters | 38 |
 | Short description | 1,200 characters / 2,000 Bytes | 970 characters / 972 Bytes |
-| Long description | 4,000 characters | 2,442 |
+| Long description | 4,000 characters | 2,549 |
 | Product feature bullets | 3–5 lines | 5 |
 | Keywords | 30 terms | 20 |
 
@@ -55,7 +55,7 @@ FAST START
 The last playlist is cached locally and is available immediately on start. If the source is older than 15 minutes, the app refreshes it in the background.
 
 OPTIONAL ACCOUNT
-Playback works without signing in. If you want device management and premium status, pair the device with a one-time code at streaminghub.org/activate. Only device name, platform and app version are transmitted.
+Playback works without signing in. If you want device management and premium status, pair the device with a one-time code at streaminghub.org/activate. During pairing only device name, platform and app version are transmitted; optional playback-progress storage for premium accounts is described in the privacy notice.
 
 TRY IT WITHOUT A PLAYLIST
 Load the demo library with public test streams to explore playback and the program guide.
@@ -106,15 +106,17 @@ The full walkthrough is in `docs/DEMO-REVIEW.md`.
 
 - The copy deliberately promises no content: StreamingHub is a player for
   sources the user adds. This matches the website and `android/README.md`.
-- Since 1.4.0 premium is sold through Amazon In-App Purchasing (SKU
-  `premium_monthly`, monthly). The listing therefore names the subscription
-  instead of hiding it, but never a price – the Amazon dialog shows that. Console
-  steps and the test round: [`UPLOAD.md`](UPLOAD.md) and
-  [`LAT-CHECKLIST.md`](LAT-CHECKLIST.md).
+- Premium is sold through Amazon In-App Purchasing: one monthly subscription
+  (SKU `premium_monthly`). There is no yearly plan in the Amazon build. The
+  listing therefore names the subscription instead of hiding it, but never a
+  price – the Amazon dialog shows that, and a duplicated price would go stale
+  with the next console change (see [`README.md`](README.md)). Console steps and
+  the test round: [`UPLOAD.md`](UPLOAD.md) and [`LAT-CHECKLIST.md`](LAT-CHECKLIST.md).
 - No performance or success promises ("guaranteed", "best"). Premium unlocks
   exactly two things, and both are named concretely above.
 - No Amazon logos and no wording that suggests a partnership; "for Fire TV" and
   "through your Amazon account" only describe compatibility and the billing
   route.
-- Assets live in `store/amazon/`; the demo walkthrough is in
-  `docs/DEMO-REVIEW.md`.
+- Assets live in `store/amazon/`; the screenshots are renders of the 1.6.0 UI
+  from `scripts/capture-amazon-screens.sh` (details in [`README.md`](README.md)),
+  the demo walkthrough is in `docs/DEMO-REVIEW.md`.

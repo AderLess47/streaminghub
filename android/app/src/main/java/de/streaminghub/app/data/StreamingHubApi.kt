@@ -45,6 +45,8 @@ data class AmazonSubscriptionState(
     val status: String,
     val channel: String,
     val currentPeriodEnd: String?,
+    /** WP03-03: positive Bestätigung genau des gesendeten Belegs. */
+    val receiptConfirmed: Boolean = false,
 )
 
 data class AccountInfo(
@@ -199,7 +201,7 @@ class StreamingHubApi(baseUrl: String = DEFAULT_BASE_URL) {
             bearerToken = activationToken,
             body = body,
         )
-        json.subscriptionState()
+        json.subscriptionState(expectedReceiptId = receiptId)
     }
 
     /** Pull model: renewals and cancellations recorded by Amazon. */
@@ -256,14 +258,23 @@ class StreamingHubApi(baseUrl: String = DEFAULT_BASE_URL) {
         true
     }
 
-    private fun JSONObject.subscriptionState(): AmazonSubscriptionState {
+    private fun JSONObject.subscriptionState(
+        expectedReceiptId: String? = null,
+    ): AmazonSubscriptionState {
         val subscription = optJSONObject("subscription")
+        val receipt = optJSONObject("receipt")
+        val receiptConfirmed = expectedReceiptId != null &&
+            receipt != null &&
+            receipt.optBoolean("verified", false) &&
+            receipt.optBoolean("active", false) &&
+            receipt.optString("receiptId") == expectedReceiptId
         return AmazonSubscriptionState(
             premiumActive = subscription?.optBoolean("premiumActive", false) ?: false,
             status = subscription?.optString("status").orEmpty().ifBlank { "none" },
             channel = subscription?.optString("channel").orEmpty().ifBlank { "web" },
             currentPeriodEnd = subscription?.optString("currentPeriodEnd")
                 ?.takeIf { it.isNotBlank() },
+            receiptConfirmed = receiptConfirmed,
         )
     }
 

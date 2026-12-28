@@ -12,10 +12,16 @@ process.env.APP_URL = "http://localhost:3000";
 
 const { get, nowIso, run } = await import("./db.ts");
 const { receiptState } = await import("./amazon-iap.ts");
-const { applyCanceledReceipt, applyVerifiedReceipt, getReceipt, subscriptionView } = await import(
-  "./amazon-subscriptions.ts"
-);
-const { cancelSubscription, createWebCheckout } = await import("./payments.ts");
+const {
+  applyCanceledReceipt,
+  applyCanceledReceiptDecision,
+  applyVerifiedReceipt,
+  applyVerifiedReceiptDecision,
+  getReceipt,
+  isActiveBoundReceipt,
+  subscriptionView,
+} = await import("./amazon-subscriptions.ts");
+const { cancelSubscription, createWebCheckout, getSubscription } = await import("./payments.ts");
 
 const DAY = 86_400_000;
 const now = Date.now();
@@ -128,8 +134,186 @@ test("an active Amazon subscription blocks a second web checkout", async () => {
 test("one Amazon customer cannot hold premium on two accounts", () => {
   seedUser("user-five");
   seedUser("user-six");
-  grant("user-five", "amazon-customer-shared");
+  const first = grant("user-five", "amazon-customer-shared");
+  const beforeOutbox = get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c;
 
-  assert.throws(() => grant("user-six", "amazon-customer-shared"), /UNIQUE|constraint/i);
+  const second = receipt({ receiptId: "receipt-second-account", renewalDate: now + 40 * DAY });
+  const outcome = applyVerifiedReceiptDecision({
+    userId: "user-six",
+    appUserId: "amazon-customer-shared",
+    receipt: second,
+    state: receiptState(second, now),
+    rawResponse: null,
+  });
+  assert.deepEqual(outcome, {
+    applied: false,
+    confirmed: false,
+    reason: "amazon_account_conflict",
+    outboxId: null,
+  });
+  assert.equal(getReceipt(second.receiptId), null, "the conflict rolls the receipt audit back");
+  assert.equal(getSubscription("user-six"), null);
+  assert.equal(getReceipt(first.receiptId)?.user_id, "user-five");
   assert.equal(subscriptionView("user-six").premiumActive, false);
+  assert.equal(subscriptionView("user-five").premiumActive, true);
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c, beforeOutbox);
+  const unique = get<{ sql: string }>(
+    `SELECT sql FROM sqlite_master WHERE name = 'idx_subs_amazon_customer'`,
+  );
+  assert.match(unique?.sql ?? "", /UNIQUE/i, "the database UNIQUE guard stays in place");
+});
+
+test("an obsolete receipt cannot cancel or bump a newer active binding", () => {
+  seedUser("user-binding");
+  const oldReceipt = grant("user-binding", "amazon-binding", {
+    receiptId: "receipt-old-binding",
+    purchaseDate: now - 60 * DAY,
+    renewalDate: now - 30 * DAY,
+  });
+  const currentReceipt = grant("user-binding", "amazon-binding", {
+    receiptId: "receipt-current-binding",
+    purchaseDate: now - DAY,
+    renewalDate: now + 30 * DAY,
+  });
+  const before = getSubscription("user-binding")!;
+  const outboxBefore = get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c;
+
+  const canceled = applyCanceledReceiptDecision({
+    userId: "user-binding",
+    receiptId: oldReceipt.receiptId,
+    appUserId: "amazon-binding",
+  });
+  assert.equal(canceled.applied, false);
+  assert.equal(canceled.outboxId, null);
+  assert.equal(getSubscription("user-binding")!.state_version, before.state_version);
+  assert.equal(getSubscription("user-binding")!.provider_receipt_id, currentReceipt.receiptId);
+  assert.equal(subscriptionView("user-binding").premiumActive, true);
+  assert.equal(getReceipt(oldReceipt.receiptId)?.status, "canceled", "receipt audit still records it");
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c, outboxBefore);
+
+  const staleReceipt = { ...oldReceipt, renewalDate: now + 10 * DAY };
+  const staleActive = applyVerifiedReceiptDecision({
+    userId: "user-binding",
+    appUserId: "amazon-binding",
+    receipt: staleReceipt,
+    state: receiptState(staleReceipt, now),
+    rawResponse: null,
+  });
+  assert.equal(staleActive.confirmed, false);
+  assert.equal(staleActive.applied, false);
+  assert.equal(getSubscription("user-binding")!.provider_receipt_id, currentReceipt.receiptId);
+  assert.equal(getSubscription("user-binding")!.state_version, before.state_version);
+});
+
+test("a legacy Amazon row without binding is adopted only when exactly one receipt exists", () => {
+  seedUser("user-legacy-one");
+  seedUser("user-legacy-many");
+  for (const [userId, receiptId, appUserId] of [
+    ["user-legacy-one", "receipt-legacy-one", "amz-legacy-one"],
+    ["user-legacy-many", "receipt-legacy-a", "amz-legacy-many"],
+  ] as const) {
+    const at = nowIso();
+    run(
+      `INSERT INTO subscriptions (id, user_id, plan, status, channel, provider,
+         provider_customer_id, provider_subscription_id, current_period_end, updated_at, created_at)
+       VALUES (?, ?, 'premium', 'active', 'amazon', 'amazon', ?, 'premium_monthly', ?, ?, ?)`,
+      `sub-${userId}`,
+      userId,
+      appUserId,
+      new Date(now + 30 * DAY).toISOString(),
+      at,
+      at,
+    );
+    run(
+      `INSERT INTO iap_receipts (id, user_id, provider, receipt_id, app_user_id, product_id,
+         product_type, status, purchase_date, renewal_date, verified_at, created_at)
+       VALUES (?, ?, 'amazon', ?, ?, 'premium_monthly', 'SUBSCRIPTION', 'active', ?, ?, ?, ?)`,
+      `row-${receiptId}`,
+      userId,
+      receiptId,
+      appUserId,
+      new Date(now - DAY).toISOString(),
+      new Date(now + 30 * DAY).toISOString(),
+      at,
+      at,
+    );
+  }
+
+  const singleReceipt = receipt({
+    receiptId: "receipt-legacy-one",
+    purchaseDate: now - DAY,
+    renewalDate: now + 40 * DAY,
+  });
+  const single = applyVerifiedReceiptDecision({
+    userId: "user-legacy-one",
+    appUserId: "amz-legacy-one",
+    receipt: singleReceipt,
+    state: receiptState(singleReceipt, now),
+    rawResponse: null,
+  });
+  assert.equal(single.confirmed, true);
+  assert.equal(getSubscription("user-legacy-one")!.provider_receipt_id, "receipt-legacy-one");
+
+  const at = nowIso();
+  run(
+    `INSERT INTO iap_receipts (id, user_id, provider, receipt_id, app_user_id, product_id,
+       product_type, status, purchase_date, renewal_date, verified_at, created_at)
+     VALUES ('row-receipt-legacy-b', 'user-legacy-many', 'amazon', 'receipt-legacy-b', 'amz-legacy-many',
+       'premium_monthly', 'SUBSCRIPTION', 'active', ?, ?, ?, ?)`,
+    new Date(now - 10 * DAY).toISOString(),
+    new Date(now + 20 * DAY).toISOString(),
+    at,
+    at,
+  );
+  const before = getSubscription("user-legacy-many")!;
+  const outboxBefore = get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c;
+  const ambiguousReceipt = receipt({
+    receiptId: "receipt-legacy-b",
+    renewalDate: now + 50 * DAY,
+  });
+  const ambiguous = applyVerifiedReceiptDecision({
+    userId: "user-legacy-many",
+    appUserId: "amz-legacy-many",
+    receipt: ambiguousReceipt,
+    state: receiptState(ambiguousReceipt, now),
+    rawResponse: null,
+  });
+  assert.equal(ambiguous.confirmed, false);
+  assert.equal(ambiguous.reason, "legacy_ambiguous");
+  assert.equal(getSubscription("user-legacy-many")!.provider_receipt_id, null);
+  assert.equal(getSubscription("user-legacy-many")!.state_version, before.state_version);
+  assert.equal(get<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox_emails`)!.c, outboxBefore);
+});
+
+test("a trial or another active channel does not confirm an unbound receipt", () => {
+  seedUser("user-trial-confirm");
+  const at = nowIso();
+  run(
+    `INSERT INTO subscriptions (id, user_id, plan, status, channel, provider, trial_ends_at, updated_at, created_at)
+     VALUES ('sub-user-trial-confirm', 'user-trial-confirm', 'premium', 'none', 'web', 'none', ?, ?, ?)`,
+    new Date(now + 5 * DAY).toISOString(),
+    at,
+    at,
+  );
+  const expiredReceipt = receipt({
+    receiptId: "receipt-expired-check",
+    renewalDate: now - DAY,
+  });
+  const state = receiptState(expiredReceipt, now);
+  const outcome = applyVerifiedReceiptDecision({
+    userId: "user-trial-confirm",
+    appUserId: "amz-trial-confirm",
+    receipt: expiredReceipt,
+    state,
+    rawResponse: null,
+  });
+  assert.equal(outcome.confirmed, false);
+  assert.equal(getSubscription("user-trial-confirm")!.channel, "web");
+  assert.equal(getSubscription("user-trial-confirm")!.trial_ends_at, new Date(now + 5 * DAY).toISOString());
+  assert.equal(isActiveBoundReceipt({
+    userId: "user-trial-confirm",
+    receiptId: "receipt-expired-check",
+    appUserId: "amz-trial-confirm",
+  }), false);
+  assert.equal(subscriptionView("user-trial-confirm").premiumActive, true);
 });

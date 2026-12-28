@@ -9,35 +9,40 @@ import com.amazon.device.iap.model.PurchaseResponse
 import com.amazon.device.iap.model.PurchaseUpdatesResponse
 import com.amazon.device.iap.model.UserDataResponse
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Amazon Appstore SDK bridge. The SDK is callback based, so every call parks a
- * [CompletableDeferred] that the listener completes. The purchase is reported to
- * the store as fulfilled only after the server accepted the receipt
+ * [CompletableDeferred] that the listener completes. Responses are matched to
+ * the pending request by their request ID, so a late answer to an earlier
+ * request cannot complete a newer one. The purchase is reported to the store
+ * as fulfilled only after the server accepted the receipt
  * (see [PremiumPurchaseController]).
  */
 class AmazonPremiumBilling(context: Context) : PremiumBilling {
 
     private val appContext = context.applicationContext
 
-    private var productDataRequest: CompletableDeferred<ProductDataResponse>? = null
-    private var purchaseRequest: CompletableDeferred<PurchaseResponse>? = null
-    private var updatesRequest: CompletableDeferred<PurchaseUpdatesResponse>? = null
+    private val productDataSlot = SdkRequestSlot<ProductDataResponse>()
+    private val purchaseSlot = SdkRequestSlot<PurchaseResponse>()
+    private val updatesSlot = SdkRequestSlot<PurchaseUpdatesResponse>()
+    private val requestLock = Mutex()
 
     private val listener = object : PurchasingListener {
         override fun onUserDataResponse(response: UserDataResponse) = Unit
 
         override fun onProductDataResponse(response: ProductDataResponse) {
-            productDataRequest?.complete(response)
+            productDataSlot.deliver(idOf(response.requestId), response)
         }
 
         override fun onPurchaseResponse(response: PurchaseResponse) {
-            purchaseRequest?.complete(response)
+            purchaseSlot.deliver(idOf(response.requestId), response)
         }
 
         override fun onPurchaseUpdatesResponse(response: PurchaseUpdatesResponse) {
-            updatesRequest?.complete(response)
+            updatesSlot.deliver(idOf(response.requestId), response)
         }
     }
 
@@ -45,54 +50,48 @@ class AmazonPremiumBilling(context: Context) : PremiumBilling {
         PurchasingService.registerListener(appContext, listener)
     }
 
-    override suspend fun offer(sku: String): PremiumOffer {
+    override suspend fun offer(sku: String): PremiumOffer = requestLock.withLock {
         val response = requestProductData(setOf(sku))
-            ?: return PremiumOffer(sku, displayPrice = null, available = false)
+            ?: return@withLock PremiumOffer(sku, displayPrice = null, available = false)
         if (response.requestStatus?.name != STATUS_SUCCESSFUL) {
-            return PremiumOffer(sku, displayPrice = null, available = false)
+            return@withLock PremiumOffer(sku, displayPrice = null, available = false)
         }
         val product = response.productData?.get(sku)
-            ?: return PremiumOffer(sku, displayPrice = null, available = false)
-        return PremiumOffer(sku, displayPrice = product.price, available = true)
+            ?: return@withLock PremiumOffer(sku, displayPrice = null, available = false)
+        PremiumOffer(sku, displayPrice = product.price, available = true)
     }
 
-    override suspend fun purchase(sku: String): BillingOutcome {
-        val deferred = CompletableDeferred<PurchaseResponse>()
-        purchaseRequest = deferred
-        return try {
-            PurchasingService.purchase(sku)
+    override suspend fun purchase(sku: String): BillingOutcome = requestLock.withLock {
+        val deferred = purchaseSlot.start()
+        try {
+            val requestId = idOf(PurchasingService.purchase(sku))
+                ?: return@withLock BillingOutcome.Failed(BILLING_NO_ANSWER)
+            purchaseSlot.bind(deferred, requestId)
             val response = withTimeoutOrNull(TIMEOUT_MS) { deferred.await() }
-                ?: return BillingOutcome.Failed("Amazon hat nicht geantwortet. Bitte versuche es erneut.")
+                ?: return@withLock BillingOutcome.Failed(BILLING_NO_ANSWER)
             outcomeOf(response)
         } finally {
-            purchaseRequest = null
+            purchaseSlot.clear(deferred)
         }
     }
 
-    override suspend fun restore(sku: String): BillingOutcome {
-        val deferred = CompletableDeferred<PurchaseUpdatesResponse>()
-        updatesRequest = deferred
-        return try {
-            PurchasingService.getPurchaseUpdates(false)
-            val response = withTimeoutOrNull(TIMEOUT_MS) { deferred.await() }
-                ?: return BillingOutcome.Failed("Amazon hat nicht geantwortet. Bitte versuche es erneut.")
-            if (response.requestStatus?.name != STATUS_SUCCESSFUL) return BillingOutcome.Unavailable
-
-            val receipt = response.receipts.orEmpty().firstOrNull { it.sku == sku }
-                ?: return BillingOutcome.Unavailable
-            val appUserId = response.userData?.userId.orEmpty()
-            if (appUserId.isBlank()) return BillingOutcome.Failed("Amazon hat keine Kundennummer geliefert.")
-
-            BillingOutcome.Purchased(
-                BillingReceipt(
-                    receiptId = receipt.receiptId,
-                    appUserId = appUserId,
-                    productId = receipt.sku,
-                ),
+    override suspend fun restore(sku: String): BillingOutcome = requestLock.withLock {
+        // Die erste Anfrage setzt `reset = true` und liefert die vollständige
+        // Kaufhistorie; jede Folgeseite setzt `reset = false`. Amazon liefert die
+        // Historie seitenweise; [ReceiptCollector] bricht nach einer festen
+        // Seitengrenze ab und bindet alle Seiten an dieselbe nichtleere
+        // Amazon-Kundennummer.
+        val collector = ReceiptCollector(sku)
+        val answered = collector.collect { reset ->
+            val response = requestPurchaseUpdates(reset) ?: return@collect null
+            ReceiptPage(
+                successful = response.requestStatus?.name == STATUS_SUCCESSFUL,
+                hasMore = response.hasMore(),
+                appUserId = response.userData?.userId.orEmpty(),
+                receipts = pageOf(response),
             )
-        } finally {
-            updatesRequest = null
         }
+        collector.restoreOutcome(answered)
     }
 
     override suspend fun acknowledge(receiptId: String) {
@@ -101,14 +100,40 @@ class AmazonPremiumBilling(context: Context) : PremiumBilling {
         }
     }
 
-    private suspend fun requestProductData(skus: Set<String>): ProductDataResponse? {
-        val deferred = CompletableDeferred<ProductDataResponse>()
-        productDataRequest = deferred
+    /** Eine Seite der Kaufhistorie; `reset` nur beim ersten Aufruf `true`. */
+    private suspend fun requestPurchaseUpdates(reset: Boolean): PurchaseUpdatesResponse? {
+        val deferred = updatesSlot.start()
         return try {
-            PurchasingService.getProductData(skus)
+            val requestId = idOf(PurchasingService.getPurchaseUpdates(reset))
+                ?: return null
+            updatesSlot.bind(deferred, requestId)
             withTimeoutOrNull(TIMEOUT_MS) { deferred.await() }
         } finally {
-            productDataRequest = null
+            updatesSlot.clear(deferred)
+        }
+    }
+
+    private fun pageOf(response: PurchaseUpdatesResponse): List<StoreReceipt> =
+        response.receipts.orEmpty().map { receipt ->
+            val cancelDate = receipt.cancelDate
+            val canceled = cancelDate != null && cancelDate.time <= System.currentTimeMillis()
+            StoreReceipt(
+                receiptId = receipt.receiptId,
+                productId = receipt.sku,
+                canceled = canceled,
+                purchaseDate = receipt.purchaseDate?.time,
+            )
+        }
+
+    private suspend fun requestProductData(skus: Set<String>): ProductDataResponse? {
+        val deferred = productDataSlot.start()
+        return try {
+            val requestId = idOf(PurchasingService.getProductData(skus))
+                ?: return null
+            productDataSlot.bind(deferred, requestId)
+            withTimeoutOrNull(TIMEOUT_MS) { deferred.await() }
+        } finally {
+            productDataSlot.clear(deferred)
         }
     }
 
@@ -136,6 +161,9 @@ class AmazonPremiumBilling(context: Context) : PremiumBilling {
             else -> BillingOutcome.Failed("Der Kauf wurde nicht abgeschlossen.")
         }
     }
+
+    private fun idOf(requestId: Any?): String? =
+        requestId?.toString()?.takeIf { it.isNotBlank() }
 
     private companion object {
         const val TIMEOUT_MS = 60_000L

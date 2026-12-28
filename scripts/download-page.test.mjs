@@ -87,3 +87,57 @@ test("download URLs are not duplicated outside the release metadata", () => {
     );
   }
 });
+
+test("the Amazon banner tells the truth and comes from i18n", () => {
+  const de = read("src/i18n/de.ts");
+  const en = read("src/i18n/en.ts");
+
+  for (const [locale, source] of [
+    ["de", de],
+    ["en", en],
+  ]) {
+    for (const key of ["cta:", "ctaAria:", "placeholder:", "liveHint:", "pendingHint:"]) {
+      assert.ok(source.includes(key), `${locale}.download.amazon must define ${key}`);
+    }
+  }
+
+  assert.doesNotMatch(de, /Premium derzeit nicht angeboten/, "the German copy must not deny Amazon IAP");
+  assert.doesNotMatch(en, /Premium is currently not offered/, "the English copy must not deny Amazon IAP");
+  assert.doesNotMatch(
+    downloadPage,
+    /locale === "de"/,
+    "download page must not branch on the locale for its own copy",
+  );
+  assert.match(downloadPage, /t\.download\.amazon\.liveHint/);
+  assert.match(downloadPage, /t\.download\.amazon\.pendingHint/);
+});
+
+test("the store button only opens a validated https link in a new tab", async () => {
+  const { safeHttpsUrl } = await import("../src/lib/safe-url.ts");
+  for (const invalid of ["", "   ", "/app.apk", "https://?x", "https://", "http://example.test/store"]) {
+    assert.equal(safeHttpsUrl(invalid), "", `invalid store URL must be rejected: ${invalid}`);
+  }
+  assert.equal(
+    safeHttpsUrl("https://www.amazon.de/dp/B000000000?tag=example"),
+    "https://www.amazon.de/dp/B000000000?tag=example",
+    "a valid https store URL must pass unchanged",
+  );
+  assert.equal(
+    safeHttpsUrl(" https://www.amazon.de/dp/B000000000 "),
+    "https://www.amazon.de/dp/B000000000",
+    "surrounding whitespace must be trimmed",
+  );
+  assert.match(
+    downloadPage,
+    /safeHttpsUrl\(env\.downloads\.amazonStore\)/,
+    "AMAZON_STORE_URL must be parsed and validated before it becomes a link",
+  );
+  assert.doesNotMatch(downloadPage, /\/\^https:/, "the page must not rely on a bare regex");
+  assert.match(downloadPage, /target="_blank"/, "an external store link must not replace the page");
+  assert.match(downloadPage, /rel="noopener noreferrer"/);
+  assert.match(
+    downloadPage,
+    /aria-label=\{t\.download\.amazon\.ctaAria\}/,
+    "the icon link needs an accessible name",
+  );
+});

@@ -20,11 +20,17 @@ data class SubmissionResult(
     val premiumActive: Boolean,
     val currentPeriodEnd: String? = null,
     val message: String? = null,
+    /**
+     * WP03-03: Bestätigung genau dieses Belegs, getrennt von allgemeinen
+     * Kontorechten (Trial, anderes Abo). Ohne sie wird kein Kauf anerkannt.
+     */
+    val receiptConfirmed: Boolean = premiumActive,
 )
 
 /**
  * Purchase state machine. It never grants premium on its own: the store receipt
- * goes to the server, and only `premiumActive` from the server response counts.
+ * goes to the server, and only a positive confirmation of this exact receipt
+ * counts for a purchase.
  */
 class PremiumPurchaseController(
     private val billing: PremiumBilling,
@@ -102,13 +108,14 @@ class PremiumPurchaseController(
             )
             return
         }
-        if (!result.premiumActive) {
+        if (!result.premiumActive || !result.receiptConfirmed) {
             _state.value = PremiumBillingState.Error(
                 result.message ?: "Der Kaufbeleg wurde vom Server nicht bestätigt.",
             )
             return
         }
-        // The store marks the item fulfilled only after the server agreed.
+        // The store marks the item fulfilled only after the server confirmed
+        // this exact receipt.
         runCatching { billing.acknowledge(receipt.receiptId) }
         _state.value = PremiumBillingState.Active(result.currentPeriodEnd)
     }

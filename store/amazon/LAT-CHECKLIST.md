@@ -1,12 +1,13 @@
-# LAT checklist for build 11 (1.4.0)
+# LAT checklist for build 13 (1.6.0)
 
 Live App Testing is the only place where a real Amazon purchase happens before
-customers see one. This list covers the three things build 11 changes: the
+customers see one. This list covers the three things the Amazon build sells: the
 purchase itself, restoring it, and continuing a title on a second device.
 
 Artifact, hashes and console steps live in [`UPLOAD.md`](UPLOAD.md). Money never
-moves in LAT: testers pay with Amazon test accounts and the receipts are sandbox
-receipts.
+moves in LAT: testers use Amazon test accounts and are not charged. LAT runs
+against production Amazon services, so receipts are verified through RVS
+production, not RVS sandbox.
 
 ## Before the round starts
 
@@ -16,12 +17,14 @@ receipts.
       without a token answers `401` (not `503 not_configured`).
 - [ ] `AMAZON_RTN_TOPIC_ARN` is set and the *Amazon-Secrets einrichten* workflow ran,
       so renewals and cancellations arrive without polling.
-- [ ] `AMAZON_RVS_SANDBOX=1` is set on the Fly app for the duration of the round.
+- [ ] `AMAZON_RVS_SANDBOX` is **not** set on the Fly app for the duration of the
+      round. LAT uses RVS production; a sandbox flag would reject or misevaluate
+      LAT receipts.
 - [ ] Two test accounts exist in App Tester (one for premium, one to prove that a
       fresh account gets nothing), each with a Fire TV device or a Fire TV Stick.
-- [ ] The LAT round carries the build 11 artifact: `versionCode 11`,
-      `versionName 1.4.0`, SHA-256 `ac2e1136…`.
-- [ ] Website is on 1.4.0: `curl -s https://streaminghub.org/api/release`.
+- [ ] The LAT round carries the build 13 artifact: `versionCode 13`,
+      `versionName 1.6.0`, SHA-256 taken from the workflow log.
+- [ ] Website is on 1.6.0: `curl -s https://streaminghub.org/api/release`.
 
 ## A. Free account behaves as before
 
@@ -97,12 +100,12 @@ Device A, test account that will buy.
 
 ## After the round
 
-- [ ] Remove `AMAZON_RVS_SANDBOX` from the Fly app – sandbox receipts must be
-      rejected in production.
+- [ ] Confirm `AMAZON_RVS_SANDBOX` is still unset on the Fly app – both LAT and
+      production receipts must be verified against RVS production.
 - [ ] Remove the test devices from the test accounts (*Einstellungen → Konto &
       Gerät → Lokale Kopplung entfernen*, or in the web dashboard) so the device
       limit is free for real customers.
-- [ ] Delete sandbox rows if a test account was promoted to a real one.
+- [ ] Delete test-account rows if a test account was promoted to a real one.
 - [ ] Record the outcome below, then hand the same checklist to the submission
       review.
 
