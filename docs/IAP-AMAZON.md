@@ -137,8 +137,10 @@ one `SUBSCRIPTION` item, terms SKU `premium_monthly`, parent SKU `premium`,
    the period end. Then: *Kauf wiederherstellen* after clearing app data, cancel
    in App Tester, and a second StreamingHub account on the same device (expect
    the conflict message).
-8. Remove the JSON file (or set `AMAZON_RVS_SANDBOX=0`) before the LAT round, so
-   no sandbox receipt can ever be verified against production rules.
+8. Before the LAT round, do both separate steps: remove the local JSON file
+   from the device (that only affects the local App Tester), and unset the
+   server secret `AMAZON_RVS_SANDBOX` separately (see LAT step 3). Removing
+   `amazon.sdktester.json` alone does not disable the server sandbox.
 
 Notes:
 
@@ -156,8 +158,11 @@ Notes:
    tester accounts, and start the round.
 2. Testers install through the LAT link; purchases use Amazon test accounts, so
    no money moves even though the receipts are real.
-3. Confirm the sandbox flag is unset for the round: `fly secrets unset AMAZON_RVS_SANDBOX`.
-   LAT uses production Amazon services and RVS production, not the RVS sandbox.
+3. Confirm the server sandbox flag is unset for the round:
+   `fly secrets unset AMAZON_RVS_SANDBOX`. The server accepts App Tester
+   receipts only while this secret is set; deleting the local
+   `amazon.sdktester.json` does not change the server sandbox. LAT uses
+   production Amazon services and RVS production, not the RVS sandbox.
 4. Run [`../store/amazon/LAT-CHECKLIST.md`](../store/amazon/LAT-CHECKLIST.md):
    free account, purchase, restore, cancellation, second device, and the pending
    payment case.

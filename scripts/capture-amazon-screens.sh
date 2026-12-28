@@ -22,6 +22,7 @@ mode="${1:-test}"
 mkdir -p "$out"
 
 if [ "$mode" = "--device" ]; then
+  echo "Hinweis: 05-kopplung nur mit synthetischem bzw. nachweislich ungültigem Code und ohne persönliches Konto aufnehmen."
   if ! command -v adb >/dev/null 2>&1; then
     echo "adb fehlt. Installiere die Android platform-tools." >&2
     exit 1
@@ -33,12 +34,14 @@ if [ "$mode" = "--device" ]; then
 
   # Reihenfolge und Navigationspfad je Screen; die Aufnahme passiert immer erst
   # auf Bestätigung, damit kein halb geladener Screen im Store landet.
+  # Für 05-kopplung gilt: nur ein synthetischer oder nachweislich ungültiger
+  # Code und kein persönliches Konto (keine echten Kontodaten) abbilden.
   shots=(
     "01-live-tv.png|Start: Demo-Inhalte geladen (Einstellungen → Demo-Modus oder Startknopf)"
     "02-programmfuehrer.png|Programmführer: Taste „TV“/Guide in der Kopfzeile"
     "03-player.png|Wiedergabe: einen Demo-Sender starten, Steuerung einblenden"
-    "04-premium.png|Einstellungen → Premium-Karte mit „3,49 € pro Monat“"
-    "05-kopplung.png|Einstellungen → „Gerät koppeln“ mit sichtbarem Code"
+    "04-premium.png|Einstellungen → Premium-Karte mit dem in der App angezeigten Amazon-Preis (kein persönliches Konto)"
+    "05-kopplung.png|Einstellungen → „Gerät koppeln“: nur synthetischen bzw. nachweislich ungültigen Code anzeigen, kein persönliches Konto abbilden"
   )
 
   for entry in "${shots[@]}"; do

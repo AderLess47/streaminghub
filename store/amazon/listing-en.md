@@ -9,7 +9,7 @@ legal statements. Plain text only, no HTML.
 | --- | --- | --- |
 | Display title | 80 characters | 38 |
 | Short description | 1,200 characters / 2,000 Bytes | 970 characters / 972 Bytes |
-| Long description | 4,000 characters | 2,442 |
+| Long description | 4,000 characters | 2,549 |
 | Product feature bullets | 3–5 lines | 5 |
 | Keywords | 30 terms | 20 |
 
@@ -55,7 +55,7 @@ FAST START
 The last playlist is cached locally and is available immediately on start. If the source is older than 15 minutes, the app refreshes it in the background.
 
 OPTIONAL ACCOUNT
-Playback works without signing in. If you want device management and premium status, pair the device with a one-time code at streaminghub.org/activate. Only device name, platform and app version are transmitted.
+Playback works without signing in. If you want device management and premium status, pair the device with a one-time code at streaminghub.org/activate. During pairing only device name, platform and app version are transmitted; optional playback-progress storage for premium accounts is described in the privacy notice.
 
 TRY IT WITHOUT A PLAYLIST
 Load the demo library with public test streams to explore playback and the program guide.

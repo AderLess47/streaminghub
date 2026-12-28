@@ -9,7 +9,7 @@ Englische Fassung: [`listing-en.md`](listing-en.md).
 | --- | --- | --- |
 | Display title | 80 Zeichen | 38 |
 | Short description | 1.200 Zeichen / 2.000 Bytes | 1.035 Zeichen / 1.059 Bytes |
-| Long description | 4.000 Zeichen | 2.784 |
+| Long description | 4.000 Zeichen | 2.902 |
 | Product feature bullets | 3–5 Zeilen | 5 |
 | Keywords | 30 Begriffe | 20 |
 
@@ -55,7 +55,7 @@ SCHNELLER START
 Die zuletzt geladene Playlist liegt lokal im Cache und steht beim Start sofort bereit. Ist die Quelle älter als 15 Minuten, aktualisiert die App sie im Hintergrund.
 
 KONTO OPTIONAL
-Die Wiedergabe funktioniert ohne Anmeldung. Wer möchte, koppelt das Gerät über einen Einmalcode auf streaminghub.org/activate, um Geräteverwaltung und Premium-Status im Konto zu sehen. Übertragen werden dabei nur Gerätename, Plattform und App-Version.
+Die Wiedergabe funktioniert ohne Anmeldung. Wer möchte, koppelt das Gerät über einen Einmalcode auf streaminghub.org/activate, um Geräteverwaltung und Premium-Status im Konto zu sehen. Beim Koppeln werden nur Gerätename, Plattform und App-Version übertragen; die optionale Speicherung des Wiedergabefortschritts für Premium-Konten ist im Datenschutzhinweis beschrieben.
 
 ZUM AUSPROBIEREN
 Ohne eigene Playlist lassen sich Demo-Inhalte mit öffentlichen Teststreams laden – ideal, um Wiedergabe und Programmführer kennenzulernen.

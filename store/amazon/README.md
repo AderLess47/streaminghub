@@ -11,11 +11,17 @@ Amazon rejects wrong dimensions without a useful error.
 | `icon-firetv-1280x720.png` | 1280 × 720 | PNG, RGB, opaque | Fire TV app icon |
 | `background-1920x1080.png` | 1920 × 1080 | PNG, RGB (24-bit) | Optional background image |
 | `promotional-1024x500.png` | 1024 × 500 | PNG, RGB | Optional promotional image; all text ≥ 50 px from the edges and legible at 300 × 146 |
-| `screenshots/01-live-tv.png` | 1920 × 1080 | PNG, RGB | Start screen in demo mode: header, demo banner, featured card, search, filters |
-| `screenshots/02-programmfuehrer.png` | 1920 × 1080 | PNG, RGB | Programme guide with running and next show |
-| `screenshots/03-player.png` | 1920 × 1080 | PNG, RGB | Player chrome (channel name, group, back) on the video surface |
-| `screenshots/04-premium.png` | 1920 × 1080 | PNG, RGB | Settings → Premium card with the Amazon price and both buttons |
-| `screenshots/05-kopplung.png` | 1920 × 1080 | PNG, RGB | Device pairing with the six-digit code |
+| `screenshots/01-live-tv.png` | 1920 × 1080 | PNG, RGBA | Start screen in demo mode: header, demo banner, featured card, search, filters |
+| `screenshots/02-programmfuehrer.png` | 1920 × 1080 | PNG, RGBA | Programme guide with running and next show |
+| `screenshots/03-player.png` | 1920 × 1080 | PNG, RGBA | Player chrome (channel name, group, back) on the video surface |
+| `screenshots/04-premium.png` | 1920 × 1080 | PNG, RGBA | Settings → Premium card with the Amazon price and both buttons |
+| `screenshots/05-kopplung.png` | 1920 × 1080 | PNG, RGBA | Device pairing with the six-digit code |
+
+All five 1920 × 1080 screenshots are exported by `AmazonScreenshotsTest` with
+`Bitmap.Config.ARGB_8888`, so the PNG files carry an alpha channel and report
+RGBA (not RGB). The pixels are opaque; this is a documented format fact, not a
+reported Amazon rejection. If a later Amazon check requires RGB-only files,
+convert the screenshots explicitly and update both this table and the exporter.
 
 `amazon.sdktester.json` in this folder is the App Tester item file (single
 monthly subscription); see [`../../docs/IAP-AMAZON.md`](../../docs/IAP-AMAZON.md).
@@ -66,7 +72,10 @@ The five PNGs are produced by `scripts/capture-amazon-screens.sh`, which runs
 - no drawn overlays, no invented version string, no third-party artwork. The
   pairing screen shows the Fire TV device profile (`Amazon Fire TV Stick`);
 - `04-premium.png` renders `PremiumBillingState.Ready("3,49 €")` – the card with
-  “Premium über Amazon abschließen” and “Kauf wiederherstellen”.
+  “Premium über Amazon abschließen” and “Kauf wiederherstellen”;
+- `05-kopplung.png` renders a synthetic fixture code (`482 913`) from
+  `AmazonScreenshotsTest`, not a live pairing session. For a device capture use
+  only a synthetic or provably invalid code and never show a personal account.
 
 ```bash
 scripts/capture-amazon-screens.sh          # renders into this folder

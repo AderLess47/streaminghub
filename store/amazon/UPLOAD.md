@@ -36,8 +36,9 @@ tell them apart.
 ## In-app purchasing
 
 1. **Console item** — Appstore → your app → *In-App Purchasing* → create a
-   **Subscription** with SKU `premium_monthly`, term *1 Month*, price per
-   [`../../docs/IAP-AMAZON.md`](../../docs/IAP-AMAZON.md) § 12. The SKU is
+   **Subscription** with SKU `premium_monthly`, term *1 Month*, price per the
+   Amazon console (see *Product model* and *Amazon Developer Console checklist*
+   in [`../../docs/IAP-AMAZON.md`](../../docs/IAP-AMAZON.md)). The SKU is
    compiled in as `DEFAULT_PREMIUM_SKU`; a different SKU needs a code change and
    a new build.
 2. **Server secret** — `AMAZON_RVS_SHARED_SECRET` is set (the RVS client already
@@ -97,8 +98,8 @@ debug APK is **not** submittable.
 | Appstore SDK | `amazon-appstore-sdk:3.0.9` asserted on the `amazonReleaseRuntimeClasspath` |
 | Permissions | `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS` plus the AndroidX-internal `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (not user-granted, confirmed with `aapt` on the debug build); no additional user permission from the store SDK |
 | Public download untouched by this flavor | `/api/release`, `/download`, `/app.apk` serve the direct 1.6.0 (build 13) |
-| Billing logic | 21 JVM tests per flavor (14 `PremiumPurchaseController`, 7 `ReceiptCollector`), including server-confirmation-before-fulfilment and paginated restore |
-| Android unit tests | 120 tests pass per flavor; Amazon adds 5 screenshot tests that skip unless `AMAZON_SCREENSHOT_DIR` is set (125 total: 120 pass, 5 skipped) |
+| Billing logic | 39 JVM tests per flavor (19 `PremiumPurchaseController`, 15 `ReceiptCollector`, 5 `SdkRequestSlot`), including exact-receipt confirmation, request-ID matching and paginated restore |
+| Android unit tests | 138 tests pass per flavor; Amazon adds 5 screenshot tests that skip unless `AMAZON_SCREENSHOT_DIR` is set (143 total: 138 pass, 5 skipped) |
 | Cross-device resume | `/api/v1/progress` live and premium-gated (`402` without premium), 12 unit tests |
 | Adaptive layout | device class from UI mode and window width, 8 unit tests |
 
