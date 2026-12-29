@@ -9,7 +9,7 @@ import their own lawfully accessible sources.
 
 - Domain: `https://streaminghub.org`
 - Support: `service@streaminghub.org`
-- Premium: **2,49 € / Monat (Endpreis; keine USt. gemäß § 19 UStG)**
+- Premium: **3,49 € / Monat (Endpreis; keine USt. gemäß § 19 UStG)**
 
 ## Stack
 
